@@ -9,6 +9,7 @@ from .feedback import Feedback
 from .flights import SHARED_BOARD, parse_query, answer_query, previous_query
 from .routing import STAFF_REASONS, handoff_reason, needs_full_catalog
 from .protection import Protection, instruction_attack, UNSAFE_TEXT, TOO_LONG_TEXT, AI_LIMIT_TEXT
+from .keyboards import reply_keyboard
 
 
 def keyboard(buttons):
@@ -102,12 +103,14 @@ class Engine:
             return False
         return self.db.staff_replied(peer,event_key,admin_id,int(message.get('conversation_message_id') or 0),int(message.get('date') or time.time()),expected_ticket_id=expected_ticket_id,text=message.get('text'),attachments=message.get('display_attachments'),history_only=history_only)
 
-    def prepare(self, request, outcome, reply=None, *, reason="", card=None, decision=None, generation=None, usage=None, keys=None):
+    def prepare(self, request, outcome, reply=None, *, reason="", card=None, decision=None, generation=None, usage=None, keys=None, include_links=False):
         decision, usage = decision or {}, usage or {}
         intro=''
         session_intro=self.db.settings().get('session_intro',SESSION_INTRO).strip()
         if reply and outcome in ('answer','clarify','greeting','handoff'):
             reply = without_opening_greeting(reply)
+        if keys is None and reply and ((outcome=='answer' and card) or include_links):
+            keys=reply_keyboard(reply,self.db.all("SELECT value,label,visibility FROM resources WHERE visibility='public'"))
         if reply and outcome in ('answer','clarify','greeting','handoff','flight_info','consent_required','consent_accepted') and self.db.needs_session_intro(request):
             intro=session_intro
             if intro:
@@ -209,7 +212,7 @@ class Engine:
                         (json.dumps(result.query), result.valid_until, request['id']))
                     self.db.execute('UPDATE conversations SET clarification_count=0 WHERE peer_id=?', (peer,))
                     self.prepare(request, result.outcome, result.text, reason=result.reason,
-                        decision={'topic':'Рейсы','intent':'flight_board'}, generation=conversation['generation'])
+                        decision={'topic':'Рейсы','intent':'flight_board'}, generation=conversation['generation'],include_links=True)
                     return
             if not self.config.external_user_data:
                 self.to_human(request,"external_processing_not_enabled")

@@ -293,7 +293,7 @@ def format_flight(flight, requested):
     label = 'Прилет' if arrival else 'Вылет'
     expected_label = 'Ожидаемый прилет' if arrival else 'Ожидаемый вылет'
     route = f'{flight.city} → Санкт-Петербург' if flight.direction=='arrival' else f'Санкт-Петербург → {flight.city}'
-    lines = [f'✈ {flight.number} · {flight.scheduled:%d.%m.%Y}', route, flight.airline]
+    lines = [f'✈️ {flight.number} · {flight.scheduled:%d.%m.%Y}', route, flight.airline]
     if normalize_number(flight.number) != normalize_number(requested):
         lines.append(f'Также обозначается {requested} (совместный рейс).')
     if flight.via and flight.via != flight.city and flight.direction=='departure':
@@ -388,7 +388,7 @@ def city_flight_line(flight):
             detail += f' · {flight.status.lower()}'
         if flight.status == 'Задержан':
             detail += f' (по расписанию {flight.scheduled:%d.%m %H:%M})'
-    return f'✈ {flight.number} · {flight.city}\n{detail}'
+    return f'✈️ {flight.number} · {flight.city}\n{detail}'
 
 
 def answer_city_query(query, board, *, now):

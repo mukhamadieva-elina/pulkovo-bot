@@ -108,7 +108,7 @@ class FastAPIWebTests(unittest.TestCase):
         self.assertNotIn(before['session_intro'],html.unescape(initial))
         intro_preview=re.search(r'<p[^>]*data-session-intro-preview>(.*?)</p>',page,re.S)[1]
         self.assertEqual(html.unescape(intro_preview),before['session_intro'])
-        draft=dict(session_intro='Здравствуйте! ✈\nНовое приветствие.',
+        draft=dict(session_intro='Здравствуйте! ✈️\nНовое приветствие.',
             consent_text='Условия обработки <данных>.',consent_url='https://airport.example/terms')
         response=self.client.post('/settings/consent-preview',data={'csrf':csrf(page),**draft})
         self.assertEqual(response.status_code,200)
