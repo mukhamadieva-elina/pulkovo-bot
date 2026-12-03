@@ -44,7 +44,7 @@ class TypedConsentTests(FeedbackFixture):
         self.db.set_settings({'consent_text':'Здравствуйте!\n\n'+DEFAULT_CONSENT_TEXT})
         offer=self.message('Привет')
         self.assertIn(INTRODUCTION,offer['reply'])
-        self.assertIn('Согласна',offer['reply'])
+        self.assertIn('Нажмите «Согласен», чтобы продолжить.',offer['reply'])
         self.assertEqual(offer['reply'].count('Здравствуйте!'),1)
         self.assertTrue(self.db.setting('consent_text').startswith('Здравствуйте!'))
         accepted=self.message('Согласна!')

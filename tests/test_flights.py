@@ -28,6 +28,28 @@ def fake_board(clock=lambda: NOW):
 
 
 class FlightSourceTests(unittest.TestCase):
+    def test_letter_suffix_does_not_invalidate_entire_board(self):
+        data=records('departure')
+        data[0]['OD_FLIGHT_NUMBER']='N4  247A'
+        parsed=parse_board(data,'departure')
+        self.assertEqual(len(parsed),len(data))
+        self.assertEqual(normalize_number(parsed[0].number),'N4247A')
+        self.assertEqual(normalize_number('n4 0247a'),'N4247A')
+        self.assertNotEqual(normalize_number('N4 247'),normalize_number('N4 247A'))
+        for invalid in ('N4 247AB','N4 12345A','N4 247А'):
+            self.assertEqual(normalize_number(invalid),'')
+
+    def test_letter_suffix_query_and_exact_lookup(self):
+        self.assertEqual(parse_query('N4 247A сегодня',now=NOW)['number'],'N4247A')
+        data=records('departure')[:1]
+        data[0]['OD_FLIGHT_NUMBER']='N4  247A'
+        board=Board(lambda direction,day,now:parse_board(data,'departure'),lambda:NOW)
+        result=answer_query({'number':'N4247A','date':'2026-11-22','direction':'departure'},board,now=NOW)
+        self.assertEqual(result.outcome,'answer')
+        self.assertIn('N4 247A',result.text)
+        result=answer_query({'number':'N4247','date':'2026-11-22','direction':'departure'},board,now=NOW)
+        self.assertEqual(result.reason,'flight_not_found')
+
     def test_real_source_fields_and_moscow_clock(self):
         flights = parse_board(records('departure'),'departure')
         shared = next(f for f in flights if 'SU 6401' in f.aliases)
@@ -169,7 +191,7 @@ class FlightQueryTests(unittest.TestCase):
 
     def test_missing_date_and_followup(self):
         q=parse_query('SU25',now=NOW)
-        self.assertIn('На какую дату',answer_query(q,now=NOW).text)
+        self.assertIn('На какой день',answer_query(q,now=NOW).text)
         self.assertEqual(parse_query('завтра',q,now=NOW)['date'],'2026-11-23')
         self.assertIsNone(parse_query('завтра',now=NOW))
         self.assertEqual(parse_query('а какой гейт?',dict(q,date='2026-11-22'),now=NOW)['direction'],'departure')
@@ -246,6 +268,7 @@ class FlightEngineTests(FeedbackFixture):
         super().setUp()
         self.now=NOW
         self.engine.flight_board=fake_board(lambda:self.now)
+        self.ai.flight_query.side_effect=lambda text,previous=None,guard=None:(parse_query(text,previous,now=self.now),{})
 
     def test_flight_answer_without_ai_counts_and_arms_feedback(self):
         row=self.message('SU6401 сегодня')
@@ -281,7 +304,7 @@ class FlightEngineTests(FeedbackFixture):
         self.engine=Engine(self.db,self.ai,self.cfg);self.engine.flight_board=fake_board(lambda:self.now)
         row=self.message('SU2831')
         self.assertEqual(row['outcome'],'clarify')
-        self.assertIn('На какую дату',row['reply'])
+        self.assertIn('На какой день',row['reply'])
         row=self.message('сегодня')
         self.assertEqual(row['reason'],'flight_board')
         self.assertEqual(json.loads(row['flight_query'])['direction'],'arrival')

@@ -34,6 +34,7 @@ class FeedbackFixture(unittest.TestCase):
         self.db.conversation(11)
         self.db.record_consent(11, 11, 'accepted', 'consent')
         self.ai = Mock()
+        self.ai.flight_query.return_value=(None,{})
         self.card = self.db.save_card(dict(topic='Парковка', title='Где парковка?', answer='Парковка у терминала.', status='published', reviewed=1))
         self.engine = Engine(self.db, self.ai, self.cfg)
         self.transport = Mock()

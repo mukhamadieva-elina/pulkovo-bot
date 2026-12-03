@@ -421,6 +421,17 @@ class Database:
                 AND vk_event_key<>? LIMIT 1""",
             (request['peer_id'],request['session_id'],request['peer_id'],request['event_key'])))
 
+    def pending_photo(self, request, generation):
+        # A delivered local question keeps its photo until the next substantive
+        # reply, within the same open session and consent/operator generation.
+        row = self.one("""SELECT attachments,reason FROM requests WHERE peer_id=?
+            AND session_id=? AND id<? AND status='sent' AND ai_generation=?
+            AND outcome IN ('answer','clarify','thanks','farewell','flight_info')
+            AND EXISTS (SELECT 1 FROM dialogue_sessions s WHERE s.id=requests.session_id AND s.closed_at IS NULL)
+            ORDER BY id DESC LIMIT 1""",
+            (request['peer_id'],request.get('session_id'),request['id'],generation))
+        return json.loads(row['attachments']) if row and row['reason']=='awaiting_photo_question' else []
+
     def history(self, peer_id, limit=4):
         generation = self.conversation(peer_id)["generation"]
         rows=list(reversed(self.all("SELECT text,reply,intro_text,image_descriptions FROM requests WHERE peer_id=? AND status='sent' AND ai_generation=? AND session_id=(SELECT id FROM dialogue_sessions WHERE peer_id=requests.peer_id AND closed_at IS NULL) AND outcome IN ('answer','clarify') AND flight_query IS NULL AND updated_at>=? AND id>coalesce((SELECT max(id) FROM requests WHERE peer_id=? AND outcome IN ('thanks','farewell') AND status='sent'),0) ORDER BY id DESC LIMIT ?", (peer_id, generation,time.time()-1800, peer_id, limit))))
@@ -431,7 +442,8 @@ class Database:
             images=json.loads(row.pop('image_descriptions'))
             if images:
                 row['image_descriptions']=images
-        return rows
+        # A photo awaiting its question has neither text nor a description yet.
+        return [row for row in rows if row['text'].strip() or row.get('image_descriptions')]
 
     def purge(self):
         cutoff = time.time() - max(1, int(self.setting("retention_days"))) * 86400

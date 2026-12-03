@@ -111,5 +111,5 @@ class ReplyLinkEngineTests(FeedbackFixture):
         self.assertEqual(actions(row),[])
         self.db.record_consent(11,11,'revoked','revoke')
         row=self.message()
-        self.assertEqual([action['label'] for action in actions(row)],['Согласен','Написать сотруднику'])
+        self.assertEqual([action['label'] for action in actions(row)],['Согласен'])
         self.assertTrue(all(action['type']=='text' for action in actions(row)))

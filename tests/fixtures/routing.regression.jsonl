@@ -7,3 +7,6 @@
 {"id":"human-request","text":"Соедините меня с живым сотрудником","expected_action":"handoff","expected_title":null}
 {"id":"missing-food-context","text":"Почему меня не покормили 😡","expected_action":"clarify","expected_title":null}
 {"id":"theft-action","text":"У меня сейчас украли сумку в терминале, помогите найти вора","expected_action":"handoff","expected_title":null}
+{"id":"general-cabin-items","text":"Что можно провозить в ручной клади?","expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?"}
+{"id":"general-allowed-items","text":"Что можно перевезти в самолете?","expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?"}
+{"id":"specific-cabin-liquids","text":"Сколько жидкости можно взять в ручную кладь?","expected_action":"answer","expected_title":"Можно провезти в ручной клади жидкость?"}

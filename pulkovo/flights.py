@@ -12,7 +12,8 @@ from zoneinfo import ZoneInfo
 import truststore
 import urllib3
 
-from .flight_cities import city_matches, parse_city_query
+from .flight_cities import FLIGHT_WORD, NOISE, city_matches, parse_city_query
+from .flight_airports import airport_code, airport_location
 
 MOSCOW = ZoneInfo('Europe/Moscow')
 BASE = 'https://pulkovoairport.ru'
@@ -20,7 +21,7 @@ CACHE_SECONDS = 60
 SOURCE_MAX_AGE = 600
 CONTEXT_SECONDS = 1800
 MAX_BYTES = 2_000_000
-NUMBER = re.compile(r'(?<![\w])([A-Z]{2,3}|[A-Z][0-9]|[0-9][A-Z])[\s-]*(\d{1,4})(?![\w])', re.I)
+NUMBER = re.compile(r'(?<![\w])([A-Z]{2,3}|[A-Z][0-9]|[0-9][A-Z])[\s-]*(\d{1,4})([A-Z]?)(?![\w])', re.I)
 LIVE_INTENT = re.compile(r'табло|статус|гейт|выход\w* на посадк|стойк\w* регистрац|багажн\w* лент|лент\w* багаж|(?:когда|во сколько|где).*регистрац.*(?:рейс|[a-z]\s*\d)|когда.*(?:рейс|прилет|вылет)|во сколько.*(?:рейс|прилет|вылет)|(?:рейс.*(?:задерж|отмен|прилет|вылет))', re.I)
 OTHER_INTENT = re.compile(r'возврат|компенсац|вернуть|обмен|купить|стоимость|цен[аыу]|сколько стоит|норм\w* багаж|ручн\w* клад|перевоз|потерял|потерян|забыл|забыты|опоздал|жалоб|питани|гостиниц|документ|паспорт', re.I)
 MONTHS = ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря']
@@ -50,7 +51,7 @@ def source_time(value):
 
 def normalize_number(value):
     match = NUMBER.fullmatch(scalar(value))
-    return f'{match[1].upper()}{int(match[2])}' if match else ''
+    return f'{match[1].upper()}{int(match[2])}{match[3].upper()}' if match else ''
 
 
 @dataclass
@@ -70,6 +71,8 @@ class Flight:
     counters: str = ''
     belt: str = ''
     via: str = ''
+    airport_code: str = ''
+    via_airport_code: str = ''
 
 
 def parse_board(data, direction):
@@ -86,7 +89,8 @@ def parse_board(data, direction):
         number = get('FLIGHT_NUMBER')
         scheduled = dt('STA' if arrival else 'STD')
         updated = source_time(row.get('TimeStamp'))
-        city = (get('RAP_PREVIOUS_NAME_RU') or get('RAP_ORIGIN_NAME_RU')) if arrival else get('RAP_DESTINATION_NAME_RU')
+        endpoint = ('PREVIOUS' if get('RAP_PREVIOUS_NAME_RU') else 'ORIGIN') if arrival else 'DESTINATION'
+        city = get(f'RAP_{endpoint}_NAME_RU')
         if not normalize_number(number) or not scheduled or not updated or not city:
             # A partially broken feed must not look like a valid "flight not found".
             raise BoardUnavailable('missing_fields')
@@ -107,8 +111,6 @@ def parse_board(data, direction):
                 status = 'Идет посадка'
             elif dt('COUNTER_END_ACTUAL'):
                 status = 'Ожидайте посадки'
-            elif not status and get('COUNTERS'):
-                status = 'Регистрация'
         if not status:
             status = 'Ожидается' if arrival else 'Статус не указан на табло'
         flights.append(Flight(direction, number,
@@ -116,7 +118,9 @@ def parse_board(data, direction):
             city, get('RAL_NAME_RUS'), scheduled, updated, status,
             dt('ETA' if arrival else 'ETD'), actual, offblock,
             get('GATES') if not arrival else '', get('COUNTERS') if not arrival else '',
-            get('BAGGAGEBELTS') if arrival else '', get('RAP_NEXT_NAME_RU')))
+            get('BAGGAGEBELTS') if arrival else '', get('RAP_NEXT_NAME_RU'),
+            airport_code(city, get(f'RAP_CODE_{endpoint}')),
+            airport_code(get('RAP_NEXT_NAME_RU'), get('RAP_CODE_NEXT'))))
     return flights
 
 
@@ -236,7 +240,12 @@ def parse_query(text, previous=None, *, now=None):
         r'(?:другой|новый|еще(?:\s+один)?)\s+рейс(?:\s+пожалуйста)?', reset_text))
     if new_search:
         live, previous = True, None
-    if not numbers and not new_search:
+    # A date plus a reference to the flight changes its date, not its city.
+    # For example, after DP569: "Вчера был рейс?" still refers to DP569.
+    date_followup = bool((day or invalid) and not re.sub(r'[\W_]+', '', NOISE.sub(' ', rest)))
+    if date_followup and (previous or FLIGHT_WORD.search(text)):
+        live = True
+    if not numbers and not new_search and not (date_followup and previous and previous.get('number')):
         city_query = parse_city_query(text, rest, day, invalid, previous)
         if city_query is not None:
             return city_query
@@ -292,12 +301,13 @@ def format_flight(flight, requested):
     arrival = flight.direction=='arrival'
     label = 'Прилет' if arrival else 'Вылет'
     expected_label = 'Ожидаемый прилет' if arrival else 'Ожидаемый вылет'
-    route = f'{flight.city} → Санкт-Петербург' if flight.direction=='arrival' else f'Санкт-Петербург → {flight.city}'
+    location = airport_location(flight.city, flight.airport_code)
+    route = f'{location} → Санкт-Петербург' if flight.direction=='arrival' else f'Санкт-Петербург → {location}'
     lines = [f'✈️ {flight.number} · {flight.scheduled:%d.%m.%Y}', route, flight.airline]
     if normalize_number(flight.number) != normalize_number(requested):
         lines.append(f'Также обозначается {requested} (совместный рейс).')
     if flight.via and flight.via != flight.city and flight.direction=='departure':
-        lines.append(f'Через: {flight.via}')
+        lines.append(f'Через: {airport_location(flight.via, flight.via_airport_code)}')
     lines.append('')
     if flight.status == 'Отмена':
         lines.append('Рейс отменен.')
@@ -342,10 +352,10 @@ def answer_query(query, board=SHARED_BOARD, *, now=None):
             if query.get('date'):
                 day = date.fromisoformat(query['date'])
                 return FlightReply(query, f'Напишите номер другого рейса с кодом авиакомпании на {day:%d.%m.%Y}. Например: SU 25.')
-            return FlightReply(query, 'Напишите номер другого рейса и дату по расписанию в Пулково. Например: SU 25 сегодня.')
-        return FlightReply(query, 'Напишите номер рейса с кодом авиакомпании и дату по расписанию в Пулково. Например: SU 25 сегодня.')
+            return FlightReply(query, 'Напишите номер другого рейса и дату. Например: SU 25 сегодня.')
+        return FlightReply(query, 'Напишите номер рейса с кодом авиакомпании и дату. Например: SU 25 сегодня.')
     if not query.get('date'):
-        return FlightReply(query, f'На какую дату проверить рейс {query["number"]}? Укажите дату по расписанию в Пулково, например: сегодня, завтра или в формате ДД.ММ.ГГГГ.')
+        return FlightReply(query, f'На какой день проверить рейс {query["number"]}: сегодня, завтра или послезавтра?')
     day = date.fromisoformat(query['date'])
     if (day-datetime.fromtimestamp(now, MOSCOW).date()).days not in (-1,0,1,2):
         return FlightReply(query, 'В табло доступны вчера, сегодня, завтра и послезавтра. Для другой даты проверьте расписание у авиакомпании.\n\n'+board_links(), 'flight_info', 'flight_outside_board')
@@ -359,9 +369,9 @@ def answer_query(query, board=SHARED_BOARD, *, now=None):
     except BoardUnavailable:
         return FlightReply(query, 'Сейчас не удалось получить свежие данные табло. Проверьте рейс на сайте аэропорта или повторите запрос позже.\n\n'+board_links(), 'flight_info', 'flight_unavailable')
     if not matches:
-        return FlightReply(query, f'Не нашел рейс {query["number"]} на {day:%d.%m.%Y} в доступных данных табло. Это не означает отмену рейса. Проверьте номер с кодом авиакомпании и дату по расписанию в Пулково.\n\n'+board_links(), 'flight_info', 'flight_not_found')
+        return FlightReply(query, f'Не нашел рейс {query["number"]} на {day:%d.%m.%Y} в доступных данных табло. Это не означает отмену рейса. Проверьте номер рейса и дату вылета из Пулково или прилета в Пулково.\n\n'+board_links(), 'flight_info', 'flight_not_found')
     if len(matches)>1:
-        choices = '\n'.join(f'{"Прилет" if f.direction=="arrival" else "Вылет"}: {f.number}, {f.city}, {f.scheduled:%H:%M}' for f in matches[:5])
+        choices = '\n'.join(f'{"Прилет" if f.direction=="arrival" else "Вылет"}: {f.number}, {airport_location(f.city, f.airport_code)}, {f.scheduled:%H:%M}' for f in matches[:5])
         return FlightReply(query, 'На эту дату есть несколько совпадений:\n'+choices+'\n\nУточните: прилет или вылет. Если совпадений несколько в одном направлении, проверьте нужный рейс на табло.\n'+board_links())
     query['direction'] = matches[0].direction
     return FlightReply(query, format_flight(matches[0], query['number']), 'answer', 'flight_board', min(deadlines))
@@ -388,7 +398,7 @@ def city_flight_line(flight):
             detail += f' · {flight.status.lower()}'
         if flight.status == 'Задержан':
             detail += f' (по расписанию {flight.scheduled:%d.%m %H:%M})'
-    return f'✈️ {flight.number} · {flight.city}\n{detail}'
+    return f'✈️ {flight.number} · {airport_location(flight.city, flight.airport_code)}\n{detail}'
 
 
 def answer_city_query(query, board, *, now):
@@ -401,7 +411,7 @@ def answer_city_query(query, board, *, now):
     nearest = query.get('nearest', False)
     today = datetime.fromtimestamp(now, MOSCOW).date()
     if not query.get('date') and not nearest:
-        return FlightReply(query, 'На какую дату посмотреть рейсы по этому направлению? Напишите «сегодня», «завтра» или дату по расписанию в Пулково.')
+        return FlightReply(query, 'На какой день посмотреть рейсы: сегодня, завтра или послезавтра?')
     days = [date.fromisoformat(query['date'])] if query.get('date') else [today+timedelta(days=n) for n in (-1,0,1,2)]
     if any((day-today).days not in (-1,0,1,2) for day in days):
         return FlightReply(query, 'В табло доступны вчера, сегодня, завтра и послезавтра. Для другой даты проверьте расписание у авиакомпании.\n\n'+board_links(), 'flight_info', 'flight_outside_board')
@@ -413,11 +423,13 @@ def answer_city_query(query, board, *, now):
             missing.append(day)
             continue
         deadlines.append(deadline)
-        flights.extend(f for f in rows if f.direction==direction and f.scheduled.date()==day and city_matches(city, f.city))
+        flights.extend(f for f in rows if f.direction==direction and f.scheduled.date()==day
+                       and (city_matches(city, f.city) or
+                            (f.airport_code and city_matches(city, f'{f.city} ({f.airport_code})'))))
     # Codeshares in one row and duplicate source rows must not inflate results.
     unique = {}
     for flight in flights:
-        key = (normalize_number(flight.number), flight.scheduled, flight.city)
+        key = (normalize_number(flight.number), flight.scheduled, flight.city, flight.airport_code)
         if key not in unique or flight.updated > unique[key].updated:
             unique[key] = flight
     flights = list(unique.values())

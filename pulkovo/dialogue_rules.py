@@ -5,11 +5,8 @@ import unicodedata
 
 
 SESSION_INTRO = 'Здравствуйте! ✈️\nБот Пулково на связи, я постараюсь помочь с вашим вопросом!'
-GREETING_PROMPT = (
-    'Напишите вопрос или отправьте фотографию. '
-    'Для поиска рейса: «SU 25 сегодня» или «Ближайший рейс в Красноярск».'
-)
-GREETING_TEXT = SESSION_INTRO + '\n\n' + GREETING_PROMPT
+GREETING_PROMPT = 'Чем могу помочь?'
+GREETING_TEXT = SESSION_INTRO
 GREETING_IDLE_SECONDS = 24 * 60 * 60
 THANKS_TEXT = 'Рад, что смог помочь! 🙂 Хорошего дня ✈️'
 FAREWELL_TEXT = 'До свидания! 👋'

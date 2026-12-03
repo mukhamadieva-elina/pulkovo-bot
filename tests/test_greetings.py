@@ -25,6 +25,7 @@ class GreetingTests(unittest.TestCase):
         self.db.conversation(11)
         self.db.record_consent(11, 11, 'accepted', 'consent')
         self.ai = Mock()
+        self.ai.flight_query.return_value=(None,{})
         # Reproduce the actual model mistake. Pure greetings must bypass it.
         self.ai.route.return_value = dict(action='acknowledge', kind='thanks', card_id=None)
         self.engine = Engine(self.db, self.ai, self.cfg)
@@ -66,7 +67,7 @@ class GreetingTests(unittest.TestCase):
         self.db.record_consent(11, 11, 'revoked', 'revoke')
         row = self.process()
         self.assertEqual(row['outcome'], 'consent_required')
-        self.assertIn('персональные данные', row['reply'])
+        self.assertIn('персональных данных', row['reply'])
         self.assertNotIn('GigaChat', row['reply'])
         self.assertEqual(row['text'], '')
         self.assertEqual(self.ai.mock_calls, [])
@@ -143,11 +144,11 @@ class GreetingTests(unittest.TestCase):
         self.assertEqual(self.db.setting('consent_version'),'v1')
         restarted=Database(self.db.path)
         self.engine=Engine(restarted,self.ai,self.cfg)
-        self.assertEqual(self.process()['reply'],text+'\n\n'+GREETING_PROMPT)
+        self.assertEqual(self.process()['reply'],text)
         with patch('pulkovo.web.GigaChat') as ai:
             page=client.post('/preview',data={'csrf':'test','action':'ai','text':'Привет','synthetic':'on'}).text
         ai.assert_not_called()
-        self.assertIn(f'<blockquote>{text}\n\n{GREETING_PROMPT}</blockquote>',page)
+        self.assertIn(f'<blockquote>{text}</blockquote>',page)
 
     def test_ai_cannot_label_a_question_or_handoff_as_gratitude(self):
         for action in ('clarify', 'handoff', 'answer'):

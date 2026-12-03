@@ -6,7 +6,8 @@ from .consent import consent_configured, consent_message, is_typed_consent
 from .search import searcher
 from .dialogue_rules import SESSION_INTRO, GREETING_PROMPT, THANKS_TEXT, FAREWELL_TEXT, FEEDBACK_THANKS_TEXT, is_greeting, is_thanks, is_farewell, without_opening_greeting
 from .feedback import Feedback
-from .flights import SHARED_BOARD, parse_query, answer_query, previous_query
+from .flights import SHARED_BOARD, answer_query, previous_query
+from .flight_intent import flight_input
 from .routing import STAFF_REASONS, handoff_reason, needs_full_catalog
 from .protection import Protection, instruction_attack, UNSAFE_TEXT, TOO_LONG_TEXT, AI_LIMIT_TEXT
 from .keyboards import reply_keyboard
@@ -24,7 +25,7 @@ class Engine:
 
     def consent_keyboard(self, settings=None):
         settings=self.db.settings() if settings is None else settings
-        return keyboard([("Согласен",{"action":"agree","version":settings['consent_version']}), ("Написать сотруднику",{"action":"decline"})])
+        return keyboard([("Согласен",{"action":"agree","version":settings['consent_version']})])
 
     def normal_keyboard(self):
         # Пустая клавиатура убирает ранее показанные постоянные кнопки VK.
@@ -114,7 +115,7 @@ class Engine:
         if reply and outcome in ('answer','clarify','greeting','handoff','flight_info','consent_required','consent_accepted') and self.db.needs_session_intro(request):
             intro=session_intro
             if intro:
-                reply=intro+'\n\n'+reply
+                reply=intro if outcome=='greeting' else intro+'\n\n'+reply
         self.db.execute("UPDATE requests SET status=?,outcome=?,reason=?,reply=?,intro_text=?,keyboard=?,card_id=?,card_version=?,topic=?,intent=?,tone=?,ai_generation=?,prompt_tokens=?,completion_tokens=?,updated_at=? WHERE id=?", (
             "ready" if reply else "done",outcome,reason,reply,intro,keys or self.normal_keyboard(),card["id"] if card else None,card["version"] if card else None,card["topic"] if card else decision.get("topic"),str(decision.get("intent",""))[:250],decision.get("tone"),generation,int(usage.get("prompt_tokens",0)),int(usage.get("completion_tokens",0)),time.time(),request["id"]))
         self.db.refresh_ticket_topics(request['peer_id'])
@@ -145,7 +146,7 @@ class Engine:
                 return
             settings = self.db.settings()
             if action == "revoke":
-                self.prepare(request,"consent_revoked","Согласие отозвано. Новые сообщения не будут передаваться ИИ. При необходимости выберите общение с сотрудником.",keys=self.consent_keyboard())
+                self.prepare(request,"consent_revoked","Согласие отозвано. Новые сообщения не будут передаваться ИИ. Для обращения к сотруднику напишите /оператор.",keys=self.consent_keyboard())
                 return
             if action in ("operator","decline"):
                 self.to_human(request,"consent_declined" if action=="decline" else "user_requested_operator")
@@ -163,7 +164,7 @@ class Engine:
                     settings=self.db.settings()
                     self.prepare(request,'consent_required',consent_message(settings),keys=self.consent_keyboard(settings))
                     return
-                message = "✅ Согласие сохранено.\n\nНапишите ваш вопрос или отправьте фотографию.\n\n/оператор: обратиться к сотруднику\n/отозвать: отозвать согласие"
+                message = "Задайте интересующий Вас вопрос, я постараюсь помочь!"
                 if self.db.conversation(peer)["human_mode"]:
                     message = "Согласие сохранено. Ваш диалог остаётся у сотрудника до завершения обращения."
                 elif self.db.conversation(peer)['bot_paused_until']>time.time():
@@ -200,9 +201,56 @@ class Engine:
             if instruction_attack(request['text']):
                 self.prepare(request,'input_rejected',UNSAFE_TEXT if protection.notice(peer,'instruction_attempt') else None,reason='instruction_attempt')
                 return
-            if not json.loads(request['attachments']):
-                query = (json.loads(request['flight_query']) if request.get('flight_query') and request['reason']=='flight_refresh'
-                         else parse_query(request['text'], previous_query(self.db, request, conversation['generation'])))
+            attachments = json.loads(request['attachments'])
+            if not attachments and request['text'].strip():
+                attachments = self.db.pending_photo(request, conversation['generation'])
+            if len(attachments) > 3 or any(a.get('type') != 'photo' for a in attachments):
+                self.to_human(request,'unsupported_attachment')
+                return
+            history = self.db.history(peer)
+            if attachments and not request['text'].strip() and not history:
+                if conversation['clarification_count'] >= int(settings['max_clarifications']):
+                    self.to_human(request,'clarification_limit')
+                else:
+                    self.db.execute('UPDATE conversations SET clarification_count=clarification_count+1 WHERE peer_id=?',(peer,))
+                    self.prepare(request,'clarify','Какой вопрос Вас интересует?',
+                        reason='awaiting_photo_question',generation=conversation['generation'])
+                return
+            generation = conversation['generation']
+            guard = lambda: self.db.allowed(peer,generation) and consent_configured(self.db.settings()) and self.db.one("SELECT 1 FROM requests WHERE id=? AND status IN ('pending','processing')",(request['id'],)) is not None
+            usage = {'prompt_tokens':0,'completion_tokens':0}
+            ai_reserved = False
+            if not attachments:
+                previous = previous_query(self.db, request, generation)
+                if request.get('flight_query') and request['reason']=='flight_refresh':
+                    query, interpret = json.loads(request['flight_query']), False
+                else:
+                    query, interpret = flight_input(request['text'],previous)
+                if interpret:
+                    if self.config.external_user_data:
+                        limit=protection.reserve_ai(peer)
+                        if limit:
+                            self.prepare(request,'rate_limited',AI_LIMIT_TEXT if protection.notice(peer,limit) else None,reason=limit)
+                            return
+                        ai_reserved=True
+                    try:
+                        if not self.config.external_user_data:
+                            raise AIError('Разбор свободных вопросов отключен')
+                        query, extracted_usage=self.ai.flight_query(request['text'],previous,guard)
+                        for key in usage:
+                            usage[key]+=int(extracted_usage.get(key,0))
+                        if not guard():
+                            raise AccessStopped('Диалог изменен во время разбора вопроса')
+                    except AccessStopped:
+                        raise
+                    except AIError:
+                        if not guard():
+                            raise AccessStopped('Диалог изменен во время разбора вопроса')
+                        if previous:
+                            self.db.execute('UPDATE requests SET flight_query=? WHERE id=?',(json.dumps(previous),request['id']))
+                        self.prepare(request,'clarify','Уточните, пожалуйста, номер рейса или город и день, который Вас интересует?',
+                            reason='flight_interpretation_failed',generation=generation,usage=usage)
+                        return
                 if query is not None:
                     result = answer_query(query, self.flight_board)
                     if not self.db.allowed(peer, conversation['generation']) or not consent_configured(self.db.settings()):
@@ -212,12 +260,12 @@ class Engine:
                         (json.dumps(result.query), result.valid_until, request['id']))
                     self.db.execute('UPDATE conversations SET clarification_count=0 WHERE peer_id=?', (peer,))
                     self.prepare(request, result.outcome, result.text, reason=result.reason,
-                        decision={'topic':'Рейсы','intent':'flight_board'}, generation=conversation['generation'],include_links=True)
+                        decision={'topic':'Рейсы','intent':'flight_board'}, generation=conversation['generation'],include_links=True,usage=usage)
                     return
             if not self.config.external_user_data:
                 self.to_human(request,"external_processing_not_enabled")
                 return
-            limit=protection.reserve_ai(peer)
+            limit=None if ai_reserved else protection.reserve_ai(peer)
             if limit:
                 self.prepare(request,'rate_limited',AI_LIMIT_TEXT if protection.notice(peer,limit) else None,reason=limit)
                 return
@@ -225,13 +273,7 @@ class Engine:
             if not cards:
                 self.to_human(request,"no_published_cards")
                 return
-            generation = conversation["generation"]
-            guard = lambda: self.db.allowed(peer,generation) and consent_configured(self.db.settings()) and self.db.one("SELECT 1 FROM requests WHERE id=? AND status IN ('pending','processing')",(request['id'],)) is not None
-            descriptions, usage = [], {"prompt_tokens":0,"completion_tokens":0}
-            attachments = json.loads(request["attachments"])
-            if len(attachments) > 3 or any(a.get("type") != "photo" for a in attachments):
-                self.to_human(request,"unsupported_attachment")
-                return
+            descriptions = []
             for attachment in attachments:
                 image = download_image(attachment["url"],guard)
                 description, image_usage = self.ai.describe_image(image,request["text"],guard)
@@ -246,24 +288,18 @@ class Engine:
             strategy = settings["search_strategy"]
             if strategy not in self.searches:
                 self.searches[strategy] = searcher(strategy,self.db)
-            history = self.db.history(peer)
             query = "\n".join([request["text"]] + descriptions + [h["text"] for h in history] + [description for h in history for description in h.get('image_descriptions',[])])
-            if descriptions and not request['text'].strip() and not history:
-                # Из одного снимка нельзя вывести цель обращения или факт жалобы.
-                candidates=[]
-                decision=self.ai.clarify_photo(request['text'],descriptions,history,guard)
-            else:
-                candidates = self.searches[strategy].select(query,cards,int(settings["search_limit"]))
-                for card in candidates:
+            candidates = self.searches[strategy].select(query,cards,int(settings["search_limit"]))
+            for card in candidates:
+                card["rendered_answer"] = self.db.render_answer(card)
+            decision = self.ai.route(request["text"],candidates,history,descriptions,guard)
+            if strategy != "full" and needs_full_catalog(decision) and len(candidates) < len(cards):
+                for key in usage:
+                    usage[key] += int(decision.get("usage",{}).get(key,0))
+                for card in cards:
                     card["rendered_answer"] = self.db.render_answer(card)
+                candidates = cards
                 decision = self.ai.route(request["text"],candidates,history,descriptions,guard)
-                if strategy != "full" and needs_full_catalog(decision) and len(candidates) < len(cards):
-                    for key in usage:
-                        usage[key] += int(decision.get("usage",{}).get(key,0))
-                    for card in cards:
-                        card["rendered_answer"] = self.db.render_answer(card)
-                    candidates = cards
-                    decision = self.ai.route(request["text"],candidates,history,descriptions,guard)
             if descriptions and decision['action']=='handoff' and decision['kind']!='thanks' and decision.get('handoff_reason') not in STAFF_REASONS and conversation['clarification_count']<int(settings['max_clarifications']):
                 # Для фото сначала выясняем вопрос, если модель лишь не нашла ответ.
                 for key in usage:

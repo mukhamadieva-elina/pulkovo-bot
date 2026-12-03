@@ -36,36 +36,94 @@ class ImageClarificationTests(unittest.TestCase):
         ident=self.engine.receive(11,11,'event-'+str(self.counter),text,attachments)
         request=self.engine.claim()
         self.assertEqual(request['id'],ident)
-        with patch('pulkovo.engine.download_image',return_value=b'image'):
+        with patch('pulkovo.engine.download_image',return_value=b'image') as download:
             self.engine.process(request)
+        self.download=download
         return self.db.one('SELECT * FROM requests WHERE id=?',(ident,))
 
-    def test_photo_without_caption_asks_ai_question_instead_of_guessing_answer(self):
+    def test_photo_without_caption_asks_locally_without_downloading(self):
         row=self.process(attachments=self.photo)
         self.assertEqual(row['outcome'],'clarify')
-        self.assertEqual(row['reply'],self.db.setting('session_intro')+'\n\n'+self.question)
-        self.assertEqual(row['prompt_tokens'],15)
-        self.assertEqual(row['completion_tokens'],6)
+        self.assertEqual(row['reply'],self.db.setting('session_intro')+'\n\nКакой вопрос Вас интересует?')
+        self.assertEqual(row['prompt_tokens'],0)
+        self.assertEqual(row['completion_tokens'],0)
+        self.download.assert_not_called()
+        self.ai.describe_image.assert_not_called()
         self.ai.route.assert_not_called()
-        self.ai.clarify_photo.assert_called_once()
+        self.ai.clarify_photo.assert_not_called()
         self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
         self.assertFalse(self.db.conversation(11)['human_mode'])
-        self.assertEqual(json.loads(row['image_descriptions']),[self.description])
+        self.assertEqual(json.loads(row['image_descriptions']),[])
 
     def test_followup_keeps_image_description_in_search_and_model_context(self):
         self.process(attachments=self.photo)
         self.engine.deliver(self.transport)
+        self.engine=Engine(self.db,self.ai,self.cfg)
         search=Mock();search.select.return_value=self.db.cards(True)
         self.engine.searches['full']=search
         row=self.process('Да, где можно сесть?')
         self.assertIn(self.description,search.select.call_args.args[0])
         history=self.ai.route.call_args.args[2]
-        self.assertEqual(history[0]['image_descriptions'],[self.description])
-        self.assertEqual(history[0]['reply'],self.question)
+        self.assertEqual(history,[])
+        self.assertEqual(self.ai.describe_image.call_args.args[:2],(b'image','Да, где можно сесть?'))
+        self.assertEqual(self.ai.route.call_args.args[3],[self.description])
         self.assertEqual(row['outcome'],'answer')
         self.assertEqual(row['reply'],'Опубликованный ответ о местах ожидания.')
         self.engine.deliver(self.transport)
         self.assertEqual(self.db.history(11)[-1]['reply'],row['reply'])
+        self.assertEqual(self.db.history(11)[-1]['image_descriptions'],[self.description])
+        self.process('А где еще можно сесть?')
+        self.ai.describe_image.assert_called_once()
+
+    def test_pending_photo_is_not_used_in_new_session(self):
+        self.process(attachments=self.photo)
+        self.engine.deliver(self.transport)
+        self.db.execute("UPDATE dialogue_sessions SET last_activity_at=1 WHERE peer_id=11")
+        self.process('Где можно посидеть?')
+        self.ai.describe_image.assert_not_called()
+
+    def test_revocation_discards_pending_photo(self):
+        self.process(attachments=self.photo)
+        self.engine.deliver(self.transport)
+        self.db.record_consent(11,11,'revoked','revoke-photo')
+        self.db.record_consent(11,11,'accepted','new-consent')
+        self.process('Где можно посидеть?')
+        self.ai.describe_image.assert_not_called()
+
+    def test_followup_after_context_window_still_uses_photo(self):
+        row=self.process(attachments=self.photo)
+        self.engine.deliver(self.transport)
+        self.db.execute('UPDATE requests SET updated_at=updated_at-3600 WHERE id=?',(row['id'],))
+        self.process('Где можно посидеть?')
+        self.ai.describe_image.assert_called_once()
+
+    def test_farewell_clears_pending_photo(self):
+        self.process(attachments=self.photo)
+        self.engine.deliver(self.transport)
+        self.process('До свидания')
+        self.engine.deliver(self.transport)
+        self.process('Где можно посидеть?')
+        self.ai.describe_image.assert_not_called()
+
+    def test_new_photo_replaces_pending_photo(self):
+        self.process(attachments=self.photo)
+        self.engine.deliver(self.transport)
+        new_photo=[{'type':'photo','url':'https://sun.userapi.com/new.jpg'}]
+        self.process(attachments=new_photo)
+        self.engine.deliver(self.transport)
+        self.ai.describe_image.assert_not_called()
+        self.process('Где можно посидеть?')
+        self.assertEqual(self.download.call_args.args[0],new_photo[0]['url'])
+
+    def test_operator_request_discards_pending_photo(self):
+        self.process(attachments=self.photo)
+        self.engine.deliver(self.transport)
+        row=self.process('/оператор')
+        self.assertEqual(row['outcome'],'handoff')
+        self.engine.deliver(self.transport)
+        self.db.resume(11)
+        self.process('Где можно посидеть?')
+        self.ai.describe_image.assert_not_called()
 
     def test_photo_can_answer_existing_clarification(self):
         self.ai.route.return_value=self.ai.clarify_photo.return_value
@@ -125,7 +183,7 @@ class ImageClarificationTests(unittest.TestCase):
             self.db.record_consent(11,11,'revoked','revoked-during-image')
             return self.description,{}
         self.ai.describe_image.side_effect=describe
-        row=self.process(attachments=self.photo)
+        row=self.process('Где можно посидеть?',self.photo)
         self.assertEqual(row['outcome'],'cancelled')
         self.assertEqual(row['image_descriptions'],'[]')
         self.ai.clarify_photo.assert_not_called()
@@ -135,13 +193,14 @@ class ImageClarificationTests(unittest.TestCase):
             self.db.record_consent(11,11,'revoked','revoked-during-question')
             return dict(action='clarify',question=self.question,kind='question',tone='neutral')
         self.ai.clarify_photo.side_effect=clarify
-        row=self.process(attachments=self.photo)
+        self.ai.route.return_value=dict(action='handoff',kind='question',handoff_reason='no_answer')
+        row=self.process('Вот',self.photo)
         self.assertEqual(row['outcome'],'cancelled')
         self.assertEqual(row['image_descriptions'],'[]')
         self.assertIsNone(row['reply'])
 
     def test_retention_removes_derived_image_content(self):
-        row=self.process(attachments=self.photo)
+        row=self.process('Где можно посидеть?',self.photo)
         self.engine.deliver(self.transport)
         self.db.execute('UPDATE requests SET created_at=1 WHERE id=?',(row['id'],))
         self.db.purge()
@@ -162,7 +221,9 @@ class ImageClarificationTests(unittest.TestCase):
                 ai.clarify_photo('',[self.description])
 
     def test_ai_failure_uses_existing_staff_fallback(self):
-        self.ai.clarify_photo.side_effect=AIError('network')
-        row=self.process(attachments=self.photo)
+        self.process(attachments=self.photo)
+        self.engine.deliver(self.transport)
+        self.ai.describe_image.side_effect=AIError('network')
+        row=self.process('Где можно посидеть?')
         self.assertEqual(row['reason'],'processing_error')
         self.assertEqual(row['outcome'],'handoff')

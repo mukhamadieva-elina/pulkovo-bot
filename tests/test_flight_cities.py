@@ -34,6 +34,26 @@ def board_with(*flights, missing=()):
 
 
 class CityQueryTests(unittest.TestCase):
+    def test_past_flight_question_keeps_number_instead_of_inventing_city(self):
+        previous=dict(number='DP569',date='2026-11-26',direction='departure')
+        for text in ('Вчера был рейс?', 'А вчера он был?', 'Этот рейс был вчера?', 'Вылет вчера?'):
+            with self.subTest(text=text):
+                self.assertEqual(parse_query(text,previous,now=NOW),
+                                 dict(number='DP569',date='2026-11-25',direction='departure'))
+        self.assertEqual(parse_query('Завтра будет рейс?',previous,now=NOW)['date'],'2026-11-27')
+
+    def test_past_flight_question_without_context_asks_for_number(self):
+        query=parse_query('Вчера был рейс?',now=NOW)
+        self.assertEqual(query,{'date':'2026-11-25'})
+        self.assertIn('номер рейса',answer_query(query,now=NOW).text)
+
+    def test_past_flight_question_preserves_or_changes_real_city(self):
+        previous=dict(mode='city',city='москву',direction='departure',date='2026-11-26')
+        query=parse_query('Вчера был рейс?',previous,now=NOW)
+        self.assertEqual(query,dict(previous,date='2026-11-25'))
+        query=parse_query('Вчера был рейс в Пермь?',dict(number='DP569'),now=NOW)
+        self.assertEqual(query,dict(mode='city',city='пермь',direction='departure',date='2026-11-25'))
+
     def test_original_question_and_explicit_city_routes(self):
         q = parse_query('Какой ближайший рейс в Красноярск', now=NOW)
         self.assertEqual(q, dict(mode='city', city='красноярск', nearest=True, direction='departure'))
@@ -48,7 +68,7 @@ class CityQueryTests(unittest.TestCase):
 
     def test_date_direction_and_city_followups(self):
         q = parse_query('Рейсы в Москву', now=NOW)
-        self.assertIn('На какую дату', answer_query(q, now=NOW).text)
+        self.assertIn('На какой день', answer_query(q, now=NOW).text)
         q = parse_query('а завтра?', q, now=NOW)
         self.assertEqual((q['city'], q['date']), ('москву', '2026-11-27'))
         q = parse_query('а в Красноярск?', q, now=NOW)
@@ -136,7 +156,7 @@ class CityAnswerTests(unittest.TestCase):
         result = answer_query(self.query('рейсы в Москву завтра'), board_with(*reversed(rows)), now=NOW)
         self.assertEqual(result.outcome, 'answer')
         self.assertIn('Пулково → Москва', result.text)
-        self.assertIn('Москва (DME)', result.text)
+        self.assertIn('Москва · Домодедово (DME)', result.text)
         self.assertIn('отменен', result.text)
         self.assertIn('Показаны 3 из 5', result.text)
         self.assertNotIn('SU 4', result.text)
@@ -171,8 +191,9 @@ class CityEngineTests(FeedbackFixture):
         super().setUp()
         self.now = NOW
         self.engine.flight_board = board_with(flight(), flight(offset=1))
+        self.ai.flight_query.side_effect=lambda text,previous=None,guard=None:(parse_query(text,previous,now=self.now),{})
 
-    def test_original_case_answers_without_ai_handoff_and_survives_restart(self):
+    def test_original_case_answers_without_handoff_and_survives_restart(self):
         row = self.message('Какой ближайший рейс в Красноярск')
         self.assertEqual((row['outcome'], row['reason']), ('answer', 'flight_board'))
         self.assertEqual(row['prompt_tokens']+row['completion_tokens'], 0)
@@ -217,10 +238,12 @@ class CityEngineTests(FeedbackFixture):
         self.assertIn('не удалось', self.transport.send.call_args.args[1])
         self.assertNotIn('SU 1', self.transport.send.call_args.args[1])
 
-    def test_city_preview_uses_same_source_without_ai(self):
+    def test_city_preview_uses_same_source_after_interpretation(self):
         client = authenticated_client(self.cfg, self.db); self.addCleanup(client.close)
         with patch('pulkovo.web.answer_query', side_effect=lambda q: answer_query(q, self.engine.flight_board, now=self.now)), patch('pulkovo.web.GigaChat') as ai:
+            ai.return_value.flight_query.return_value=(dict(mode='city',city='красноярск',nearest=True,direction='departure'),{})
             page = client.post('/preview', data={'csrf':'test', 'action':'ai', 'synthetic':'on', 'text':'ближайший рейс в Красноярск'})
         self.assertEqual(page.status_code, 200)
         self.assertIn('SU 1', page.text)
-        ai.assert_not_called()
+        ai.return_value.flight_query.assert_called_once()
+        ai.return_value.route.assert_not_called()

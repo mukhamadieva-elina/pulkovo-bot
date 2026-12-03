@@ -23,12 +23,13 @@ from itsdangerous import BadSignature, URLSafeSerializer
 
 from .ai import AIError, GigaChat
 from .db import Database
-from .dialogue_rules import SESSION_INTRO, GREETING_PROMPT, THANKS_TEXT, FAREWELL_TEXT, is_greeting, is_thanks, is_farewell
+from .dialogue_rules import SESSION_INTRO, THANKS_TEXT, FAREWELL_TEXT, is_greeting, is_thanks, is_farewell
 from .consent import consent_message, valid_consent_url
 from .importer import import_workbook, inspect_workbook, template_workbook
 from .search import searcher
 from .resources import display_answer, resource_keys, answer_parts
-from .flights import parse_query, answer_query
+from .flights import answer_query
+from .flight_intent import flight_input
 from .topics import topic_label
 from .operator import OperatorInbox
 from .statistics import MOSCOW, PERIODS, automation_report, feedback_report, statistics_period
@@ -44,6 +45,7 @@ LABELS.update({'waiting_user':'Ждём пользователя','staff_joined'
 LABELS.update({'thanks':'Благодарность','acknowledge':'Ответ на благодарность','bot':'У бота'})
 LABELS['greeting']='Приветствие'
 LABELS['farewell']='Прощание'
+LABELS['awaiting_photo_question']='Ожидает вопроса к фотографии'
 LABELS.update({'feedback':'Оценка помощи бота','feedback_duplicate':'Оценка уже сохранена','feedback_invalid':'Недействительная оценка'})
 LABELS.update({'inactivity':'Закрыто по неактивности','manual':'Завершено сотрудником'})
 LABELS.update({'normal':'Без ограничений полётов','cover':'При ограничениях полётов (КОВЁР)'})
@@ -572,19 +574,23 @@ def create_app(config, database=None):
                         decision=dict(action='acknowledge',kind='thanks',reply=THANKS_TEXT,reason='Готовый ответ без вызова ИИ.')
                         return render(request, "preview.html",title="Проверка ответа",text=text,decision=decision,answer_card=None)
                     if is_greeting(text):
-                        decision=dict(action='greeting',reply=(db.setting('session_intro') or SESSION_INTRO)+'\n\n'+GREETING_PROMPT,reason='Начало новой сессии с приветствием, без вызова ИИ.')
+                        decision=dict(action='greeting',reply=(db.setting('session_intro') or SESSION_INTRO),reason='Начало новой сессии с приветствием, без вызова ИИ.')
                         return render(request, "preview.html",title="Проверка ответа",text=text,decision=decision,answer_card=None)
-                    query = parse_query(text)
+                    query,interpret = flight_input(text)
+                    ai=None
+                    if interpret:
+                        ai=GigaChat(config)
+                        query,_=ai.flight_query(text)
                     if query is not None:
                         result = answer_query(query)
                         decision = dict(action=result.outcome, source='flight_board', reply=result.text,
-                                        topic='Рейсы', reason='Поиск по табло Пулково без вызова ИИ.')
+                                        topic='Рейсы', reason='Данные из табло Пулково. Вопрос разобран ИИ.' if interpret else 'Поиск по табло Пулково без вызова ИИ.')
                         return render(request, "preview.html",title="Проверка ответа",text=text,decision=decision,answer_card=None)
                     if not selected:
                         raise ValueError("Сначала опубликуйте проверенные карточки.")
                     for card in selected:
                         card["rendered_answer"]=db.render_answer(card)
-                    ai=GigaChat(config)
+                    ai=ai or GigaChat(config)
                     decision=ai.route(text,selected)
                     if needs_full_catalog(decision) and len(selected)<len(candidates):
                         for card in candidates:
