@@ -11,7 +11,8 @@ AUTO_INVITE_INTERVAL = 60 * 60
 QUESTION = """Насколько полезной была помощь бота?
 
 Выберите оценку от 1 до 5 ⭐"""
-CONFIRMATION_QUESTION = 'Удалось помочь с Вашим вопросом?'
+CONFIRMATION_QUESTION = 'Удалось ли помочь с Вашим вопросом?'
+LEGACY_CONFIRMATION_QUESTION = 'Удалось помочь с Вашим вопросом?'
 CONFIRMATION_CHOICES = {'yes':'Да', 'no':'Нет', 'more':'Есть еще вопрос'}
 
 
@@ -26,10 +27,11 @@ def confirmation_prompt(keyboard):
 
 
 def display_reply(text, keyboard):
-    if text==CONFIRMATION_QUESTION:
+    if text in (CONFIRMATION_QUESTION,LEGACY_CONFIRMATION_QUESTION):
         return text
     prompt=confirmation_prompt(keyboard)
-    return text+'\n\n'+prompt if text and prompt else text
+    # Only historical combined replies have these buttons on the answer itself.
+    return text+'\n\n'+LEGACY_CONFIRMATION_QUESTION if text and prompt else text
 
 
 def rating_button(token):
@@ -106,9 +108,11 @@ class Feedback:
         keys['inline']=True
         keys['one_time']=False
         token=secrets.token_urlsafe(24)
-        asked=self.db.one('''SELECT 1 FROM feedback_surveys f JOIN requests r ON r.id=f.request_id
-            WHERE r.session_id=? AND f.confirmation_prompt=1''',(request.get('session_id'),))
-        if not asked:
+        asked=self.db.one('''SELECT f.id FROM feedback_surveys f JOIN requests r ON r.id=f.request_id
+            WHERE r.session_id=? AND f.confirmation_prompt=1 ORDER BY f.id DESC LIMIT 1''',(request.get('session_id'),))
+        continued=asked and self.db.one('''SELECT 1 FROM feedback_surveys f JOIN requests r ON r.id=f.request_id
+            WHERE r.session_id=? AND f.id>=? AND f.helpfulness IN ('no','more')''',(request.get('session_id'),asked['id']))
+        if not asked or continued:
             buttons=[{'action':{'type':'text','label':label,
                 'payload':json.dumps({'action':'feedback_open','token':token,'choice':choice})},
                 'color':'positive' if choice=='yes' else 'secondary'}

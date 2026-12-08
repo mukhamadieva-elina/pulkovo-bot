@@ -10,7 +10,7 @@ GREETING_TEXT = SESSION_INTRO
 GREETING_IDLE_SECONDS = 24 * 60 * 60
 THANKS_TEXT = 'Рад, что смог помочь! 🙂 Хорошего дня ✈️'
 FAREWELL_TEXT = 'До свидания! 👋'
-FEEDBACK_THANKS_TEXT = 'Спасибо за оценку!\n\nЕсли появится новый вопрос, напишите сюда.'
+FEEDBACK_THANKS_TEXT = 'Спасибо за оценку!\n\nЕсли понадобится помощь, я на связи 🙂'
 
 
 def without_opening_greeting(text):

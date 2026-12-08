@@ -17,7 +17,7 @@ def control_label(payload):
         return ''
     if data['action']=='feedback_open':
         if data.get('choice') in CONFIRMATION_CHOICES:
-            return 'Ответ на «Удалось помочь?»: '+CONFIRMATION_CHOICES[data['choice']]
+            return 'Ответ на «Удалось ли помочь?»: '+CONFIRMATION_CHOICES[data['choice']]
         return 'Оценить помощь'
     if data['action']=='feedback':
         stars=star_rating(data.get('rating'))

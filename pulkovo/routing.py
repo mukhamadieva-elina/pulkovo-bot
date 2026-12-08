@@ -1,6 +1,8 @@
 """Routing decisions shared by VK processing and the admin preview."""
 
 import re
+import math
+from collections import Counter
 
 from .dialogue_rules import without_opening_greeting
 from .keyboards import link_buttons
@@ -63,8 +65,47 @@ def selected_cards(decision, cards):
 def combined_reply(cards, selected):
     """Only published text, never model-generated prose; no repeated salutations."""
     by_id={c['id']:c for c in cards}
-    parts=[card_reply(by_id[s['card_id']]['rendered_answer'],s.get('answer_scope','exact')) for s in selected]
+    parts=[card_reply(selected_text(by_id[s['card_id']],s),s.get('answer_scope','exact')) for s in selected]
     return '\n\n'.join(without_opening_greeting(p) if len(parts)>1 else p for p in parts)
+
+
+def answer_fragments(answer):
+    """Complete source sentences/paragraphs; never split numbers or URL components."""
+    parts=re.split(r'(?<=[.!?])\s+(?=[А-ЯЁA-Z«])|\n[ \t]*\n',answer.strip())
+    return [dict(id=i+1,text=part.strip()) for i,part in enumerate(p for p in parts if p.strip())]
+
+
+def relevant_fragments(question, cards, limit=8):
+    """Navigation hints from answer bodies, not authority to send an answer."""
+    def terms(value):
+        return {word[:5] for word in re.findall(r'[а-яa-z0-9]+',value.casefold().replace('ё','е')) if len(word)>3}
+    query=terms(question)
+    rows=[dict(card_id=c['id'],fragment_id=f['id'],text=f['text'])
+          for c in cards for f in answer_fragments(c['rendered_answer'])]
+    tokens=[terms(r['text']) for r in rows]
+    counts=Counter(t for row in tokens for t in row)
+    scored=[(sum(math.log1p(len(rows)/counts[t]) for t in query & ts)/math.sqrt(max(1,len(ts))),r)
+            for r,ts in zip(rows,tokens) if query & ts]
+    return [r for _,r in sorted(scored,key=lambda item:item[0],reverse=True)[:limit]]
+
+
+def selected_text(card, selection):
+    ids=selection.get('fragment_ids')
+    if ids is None:
+        return card['rendered_answer']
+    fragments=answer_fragments(card['rendered_answer'])
+    if (selection.get('answer_scope')!='exact' or card.get('action','answer')!='answer'
+            or selection.get('evidence_id')!=evidence_id(card)
+            or not isinstance(ids,list) or not ids
+            or any(type(i) is not int or i<1 or i>len(fragments) for i in ids)
+            or ids!=sorted(set(ids))):
+        raise ValueError('Укажи fragment_ids из answer выбранной карточки по порядку, без повторов, с ее evidence_id. Фрагменты разрешены только для exact и action=answer.')
+    for i in ids:
+        if i>1 and i-1 not in ids and re.match(
+                r'^(?:в (?:остальных|других) случаях|в (?:этом|таком) случае|иначе|тогда|он[аи]?\b|они\b|это\b)',
+                fragments[i-1]['text'],re.I):
+            raise ValueError('Фрагмент '+str(i)+' ссылается на предыдущий контекст. Включи нужное предыдущее предложение или выбери другой самостоятельный фрагмент, который отвечает на вопрос.')
+    return ' '.join(fragments[i-1]['text'] for i in ids)
 
 
 def evidence_id(card):

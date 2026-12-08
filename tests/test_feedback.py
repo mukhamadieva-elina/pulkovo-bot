@@ -348,7 +348,7 @@ class FeedbackVoteTests(FeedbackFixture):
         survey = self.send_survey(); self.ai.reset_mock()
         before = automation_summary(self.db, 0, self.now+100)
         row = self.message('5 ⭐', payload=self.payload(survey))
-        self.assertEqual((row['outcome'], row['reply']), ('feedback', 'Спасибо за оценку!\n\nЕсли появится новый вопрос, напишите сюда.'))
+        self.assertEqual((row['outcome'], row['reply']), ('feedback', 'Спасибо за оценку!\n\nЕсли понадобится помощь, я на связи 🙂'))
         self.assertEqual(self.survey()['rating_stars'], 5)
         self.assertIsNone(self.survey()['rating'])
         row = self.message('1 ⭐', payload=self.payload(survey, 1))

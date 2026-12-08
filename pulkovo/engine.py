@@ -168,7 +168,7 @@ class Engine:
                     result=Feedback(self.db).respond(peer,payload.get('token',''),payload['choice'])
                     replies={
                         'no':'Что осталось непонятным или нерешенным? Напишите, и я постараюсь помочь 🙂',
-                        'more':'Конечно 🙂 Задайте следующий вопрос.',
+                        'more':'Чем еще могу помочь?',
                         'unavailable':Feedback(self.db).button_notice(peer,payload.get('token','')) if result=='unavailable' else '',
                     }
                     keys=json.dumps({'inline':True,'buttons':[[rating_button(payload['token'])]]},ensure_ascii=False) if result=='no' else None
@@ -416,7 +416,8 @@ class Engine:
                 if len(body)>3500:
                     self.prepare(request,'clarify','Какой из Ваших вопросов разобрать первым?',generation=generation,usage=usage)
                     return
-                snapshots=[dict(card_id=c['id'],version=c['version'],answer_scope=choice.get('answer_scope','exact')) for c,choice in zip(chosen,choices)]
+                snapshots=[dict(card_id=c['id'],version=c['version'],answer_scope=choice.get('answer_scope','exact'),
+                    **{k:choice[k] for k in ('fragment_ids','evidence_id') if k in choice}) for c,choice in zip(chosen,choices)]
                 self.prepare(request,'answer',body,reason='general_guidance' if len(choices)==1 and choices[0].get('answer_scope')=='general' else '',
                     card=card,decision=decision,generation=generation,usage=usage,answer_cards=snapshots)
             else:
@@ -431,7 +432,7 @@ class Engine:
                 self.prepare(request,'cancelled',reason='consent_or_dialogue_changed',usage=usage)
             elif isinstance(exc,AIError) and exc.retryable and generation is not None:
                 self.prepare(request,'processing_unavailable',
-                    'Сейчас не удалось обработать вопрос. Попробуйте отправить его чуть позже. Если помощь нужна срочно, напишите /оператор.',
+                    'Сейчас не удалось обработать вопрос. Попробуйте отправить его чуть позже.',
                     reason='ai_temporarily_unavailable',generation=generation,usage=usage)
             else:
                 self.to_human(request,"processing_error",usage=usage)
@@ -483,10 +484,14 @@ class Engine:
                     stale_card=True
                     break
             if refs and not stale_card:
-                rendered=combined_reply(live,refs)
+                try:
+                    rendered=combined_reply(live,refs)
+                except ValueError:
+                    rendered=''
+                    stale_card=True
                 body=request['reply']
                 prefix=request['intro_text']+'\n\n' if request.get('intro_text') else ''
-                stale_card=bool(prefix and not body.startswith(prefix))
+                stale_card=stale_card or bool(prefix and not body.startswith(prefix))
                 if prefix and body.startswith(prefix):
                     body=body[len(prefix):]
                 expected={rendered,without_opening_greeting(rendered)}

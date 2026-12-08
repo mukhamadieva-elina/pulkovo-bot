@@ -1,11 +1,42 @@
 import json
 from test_feedback import FeedbackFixture
 from pulkovo.statistics import automation_summary
-from pulkovo.feedback import CONFIRMATION_QUESTION
+from pulkovo.feedback import CONFIRMATION_QUESTION, LEGACY_CONFIRMATION_QUESTION, display_reply
 from pulkovo.operator import OperatorInbox
 
 
 class CompletionFeedbackTests(FeedbackFixture):
+    def test_explicit_more_questions_rearms_prompt_only_after_new_answer(self):
+        first=self.message()
+        self.message('Есть еще вопрос',payload=self.button(first,'Есть еще вопрос'))
+        original=self.prompt()['id']
+        self.message('Мой рейс задержали',outcome='clarify')
+        self.assertEqual(self.prompt()['id'],original)
+        self.assertFalse(self.engine.deliver(self.transport))
+        self.message('Еще один вопрос о парковке')
+        self.assertNotEqual(self.prompt()['id'],original)
+        self.engine.deliver(self.transport)
+        self.assertEqual(self.transport.send.call_args.args[1],'Удалось ли помочь с Вашим вопросом?')
+        repeated=self.prompt()['id']
+        self.message('А где въезд?')
+        self.assertEqual(self.prompt()['id'],repeated)
+        self.assertFalse(self.engine.deliver(self.transport))
+
+    def test_negative_reply_rearms_prompt_after_followup_answer(self):
+        first=self.message()
+        self.message('Нет',payload=self.button(first,'Нет'))
+        old=self.prompt()['id']
+        self.message('Уточняю вопрос')
+        self.assertNotEqual(self.prompt()['id'],old)
+        self.engine.deliver(self.transport)
+        self.assertEqual(self.transport.send.call_args.args[1],CONFIRMATION_QUESTION)
+
+    def test_historical_prompt_keeps_original_wording_without_extra_question(self):
+        first=self.message()
+        keys=first['feedback_keyboard']
+        self.assertEqual(display_reply(LEGACY_CONFIRMATION_QUESTION,keys),LEGACY_CONFIRMATION_QUESTION)
+        self.assertEqual(display_reply('Прежний ответ.',keys),'Прежний ответ.\n\n'+LEGACY_CONFIRMATION_QUESTION)
+
     def prompt(self):
         return self.db.one("SELECT * FROM requests WHERE outcome='feedback_prompt' ORDER BY id DESC LIMIT 1")
 
