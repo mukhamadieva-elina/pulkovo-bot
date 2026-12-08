@@ -1,14 +1,12 @@
 import copy
 import json
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from pulkovo.flights import (Board, BoardUnavailable, MOSCOW, SOURCE_MAX_AGE,
-    answer_query, fetch_board, format_flight, normalize_number, parse_board, parse_query)
+from pulkovo.flights import Board, BoardUnavailable, MOSCOW, answer_query, fetch_board, format_flight, normalize_number, parse_board, parse_query
 from pulkovo.statistics import automation_summary
 from pulkovo.sessions import close_session
 from pulkovo.operator import OperatorInbox

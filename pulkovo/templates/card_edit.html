@@ -6,25 +6,29 @@
 <input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="version" value="{{card.version}}"><input type="hidden" name="resource_snapshot" value="{{resource_snapshot}}">
 <label>Вопрос<input name="title" value="{{card.title}}" required maxlength="600"></label>
 <label>Тема<input name="topic" value="{{card.topic|topic_label}}" list="card-topics" required maxlength="250" placeholder="Например, багаж и ручная кладь"></label>
+<p class="small muted">Выберите тему из списка или введите новую. Изменение темы здесь относится только к этой карточке.</p>
 <datalist id="card-topics">{% for topic in topics %}<option value="{{topic}}">{% endfor %}</datalist>
 <label id="answer-label" for="answer-text">Ответ</label>
 <textarea id="answer-text" name="answer" rows="9">{{editor_answer}}</textarea>
 {% if card.visibility=='public' %}
 <div id="answer-editor" class="answer-editor" contenteditable="true" role="textbox" aria-labelledby="answer-label" aria-multiline="true" hidden>{% for part in editor_parts %}{% if part.resource %}{% set r=part.resource %}<span class="answer-field" contenteditable="false" data-resource-key="{{r.key}}" tabindex="0" title="{{r.label or r.value}}" aria-label="{{r.label or r.value}}: {{r.value}}">{{r.value}}</span>{% else %}{{part.text}}{% endif %}{% endfor %}</div>
 <p class="small muted answer-hint" id="answer-hint" hidden>Наведите на ссылку или контакт, чтобы увидеть название. Изменения в <a href="{{url_for('resources')}}" target="_blank" rel="noopener">справочнике</a> автоматически обновляют связанные ответы.</p>
-<details class="resource-picker"><summary>Вставить ссылку или контакт</summary>
-{% if resources %}<label>Ссылка или контакт<select id="resource-choice"><option value="">Выберите из списка</option>{% for r in resources %}<option value="{{r.key}}" data-value="{{r.value}}" data-label="{{r.label or r.value}}">{{r.label or r.value}}</option>{% endfor %}</select></label>
-<p id="resource-preview" class="small muted" aria-live="polite"></p><button type="button" id="insert-resource" disabled>Вставить</button>
-{% else %}<p class="small muted">Сохранённых ссылок и контактов пока нет.</p>{% endif %}
-<p class="small muted"><a href="/resources" target="_blank" rel="noopener">Добавить или изменить в справочнике ↗</a></p>
-</details>
+<section class="resource-picker" data-resource-picker hidden aria-label="Ссылки и контакты для ответа">
+<h3>Добавить в ответ ссылку или контакт</h3>
+<p class="small muted">Поставьте курсор в нужное место ответа и нажмите «Вставить в ответ» рядом со ссылкой или контактом. Если курсор не установлен, добавим в конец.</p>
+{% if resources %}<label>Поиск по названию или значению<input type="search" id="resource-search" placeholder="Например, схема аэропорта или справочная"></label>
+<div class="resource-picker-list">{% for r in resources %}<div class="resource-picker-item" data-resource-option data-key="{{r.key}}" data-value="{{r.value}}" data-label="{{r.label or r.value}}"><div><strong>{{r.label or r.value}}</strong><span>{{r.value}}</span></div><button type="button" data-insert-resource="{{r.key}}" aria-label="Вставить в ответ: {{r.label or r.value}}">Вставить в ответ</button></div>{% endfor %}</div>
+<p id="resource-empty" class="small muted" hidden>Ничего не найдено. Измените запрос или добавьте новую запись.</p>
+<p id="resource-insert-status" class="small muted" role="status" aria-live="polite"></p>
+{% else %}<p class="small muted">Сохраненных ссылок и контактов пока нет.</p>{% endif %}
+<a href="/resources" target="_blank" rel="noopener">Создать или изменить ссылку / контакт ↗</a>
+</section>
 {% endif %}
 <details class="editor-options"><summary>Дополнительно — когда и как использовать ответ</summary>
 <label>Другие формулировки вопроса <span class="muted">· необязательно</span><textarea name="variants" rows="3">{{card.question_variants|jsonlist|join('
 ')}}</textarea><small>Помогают распознать тот же вопрос другими словами. Каждая формулировка — с новой строки.</small></label>
 <label>Когда подходит этот ответ <span class="muted">· необязательно</span><textarea name="conditions" rows="3">{{card.conditions}}</textarea><small>Например: «Только для парковки P1». Помогает ИИ выбрать подходящий ответ.</small></label>
-<label>Когда использовать<select name="mode">{% for opt in ['any','normal','cover'] %}<option value="{{opt}}" {{'selected' if card.mode==opt else ''}}>{{opt|label}}</option>{% endfor %}</select></label>
-<label>После выбора ответа<select name="action"><option value="answer" {{'selected' if card.action=='answer' else ''}}>Отправить ответ</option><option value="handoff" {{'selected' if card.action=='handoff' else ''}}>Передать обращение сотруднику</option></select></label>
+<label>Действие бота<select name="action"><option value="answer" {{'selected' if card.action=='answer' else ''}}>Ответить текстом этой карточки</option><option value="handoff" {{'selected' if card.action=='handoff' else ''}}>Передать сотруднику вместо ответа</option></select><small>Передачу выбирайте только для вопросов, которые должен решать сотрудник. В этом случае текст карточки пассажиру не отправляется.</small></label>
 </details>
 <p class="small muted">Публикуйте ответ, когда проверили текст и его актуальность. Черновики бот не использует.</p>
 <div class="actions">

@@ -1,10 +1,8 @@
-import hashlib
+from db_support import database_url
 import html
 import re
-from contextlib import closing
 import io
 import json
-import sqlite3
 import tempfile
 import time
 import threading
@@ -19,7 +17,6 @@ from pulkovo.config import Config
 from pulkovo.db import Database
 from pulkovo.engine import Engine
 from pulkovo.importer import import_workbook, inspect_workbook, template_workbook
-from pulkovo.migrations import migrate
 from pulkovo.consent import consent_message
 from pulkovo.web import create_app
 from fastapi.testclient import TestClient
@@ -57,9 +54,9 @@ class Transport:
 class SystemTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
-        self.path=Path(self.temp.name)/"bot.sqlite3"
-        self.db=Database(self.path)
-        self.cfg=Config(self.path,group_id=123,external_user_data=True,admin_password="test-password",secret_key="only-test-secret")
+        self.dsn=database_url(self)
+        self.db=Database(self.dsn)
+        self.cfg=Config(self.dsn,data_directory=Path(self.temp.name),group_id=123,external_user_data=True,admin_password="test-password",secret_key="only-test-secret")
         self.ai=FakeAI()
         self.engine=Engine(self.db,self.ai,self.cfg)
         self.db.set_settings({"consent_version":"v1","consent_url":"https://airport.example/consent","consent_ready":"true"})
@@ -88,51 +85,15 @@ class SystemTests(unittest.TestCase):
 
     def test_migrations_idempotent(self):
         self.card()
-        Database(self.path)
-        self.assertEqual(len(self.db.all("SELECT * FROM schema_migrations")),15)
+        Database(self.dsn)
+        self.assertEqual(len(self.db.all("SELECT * FROM schema_migrations")),2)
         self.assertEqual(len(self.db.cards()),1)
 
-    def test_upgrade_preserves_data_and_backs_up(self):
-        folder=Path(self.temp.name)/"sql"
-        folder.mkdir()
-        (folder/"001_initial.sql").write_text("CREATE TABLE example(id INTEGER PRIMARY KEY, value TEXT);\n")
-        path=Path(self.temp.name)/"old.sqlite3"
-        migrate(path,folder)
-        with closing(sqlite3.connect(path)) as con, con:
-            con.execute("INSERT INTO example VALUES (1,'kept')")
-        (folder/"002_extra.sql").write_text("ALTER TABLE example ADD COLUMN tag TEXT DEFAULT '';\n")
-        migrate(path,folder)
-        with closing(sqlite3.connect(path)) as con, con:
-            self.assertEqual(con.execute("SELECT value,tag FROM example").fetchone(),("kept",""))
-        self.assertTrue(list((path.parent/"backups").glob("*.sqlite3")))
 
-    def test_failed_migration_rolls_back(self):
-        folder=Path(self.temp.name)/"sql"
-        folder.mkdir()
-        (folder/"001_broken.sql").write_text("CREATE TABLE should_rollback(id INTEGER);\nTHIS IS NOT SQL;\n")
-        path=Path(self.temp.name)/"broken.sqlite3"
-        with self.assertRaises(sqlite3.Error):
-            migrate(path,folder)
-        with closing(sqlite3.connect(path)) as con, con:
-            self.assertIsNone(con.execute("SELECT name FROM sqlite_master WHERE name='should_rollback'").fetchone())
-            self.assertEqual(con.execute("SELECT count(*) FROM schema_migrations").fetchone()[0],0)
-
-    def test_changed_migration_rejected(self):
-        folder=Path(self.temp.name)/"sql"
-        folder.mkdir()
-        file=folder/"001_a.sql"
-        file.write_text("CREATE TABLE example(id INTEGER);\n")
-        path=Path(self.temp.name)/"changed.sqlite3"
-        migrate(path,folder)
-        file.write_text("CREATE TABLE other(id INTEGER);\n")
-        with self.assertRaises(RuntimeError):
-            migrate(path,folder)
-
-    def test_drafts_internal_and_wrong_mode_excluded(self):
+    def test_drafts_internal_and_disabled_excluded(self):
         good=self.card()
         self.card(status="draft")
         self.card(visibility="internal")
-        self.card(mode="cover")
         self.card(status="disabled")
         self.assertEqual([c["id"] for c in self.db.cards(True)],[good])
 
@@ -228,7 +189,7 @@ class SystemTests(unittest.TestCase):
 
     def test_external_processing_gate(self):
         self.accept()
-        cfg=Config(self.path,external_user_data=False)
+        cfg=Config(self.dsn,data_directory=Path(self.temp.name),external_user_data=False)
         self.engine=Engine(self.db,self.ai,cfg)
         row=self.message()
         self.assertEqual(row["reason"],"external_processing_not_enabled")
@@ -593,27 +554,13 @@ class SystemTests(unittest.TestCase):
         self.assertIn('1555, {phone}.',card['answer'])
         self.assertEqual(self.db.render_answer(card),text)
 
-    def test_resource_labels_upgrade_preserves_keys_and_answers(self):
-        directory=Path(self.temp.name)/'old-migrations'
-        directory.mkdir()
-        for path in (Path(__file__).parent.parent/'pulkovo/sql').glob('00[123]_*.sql'):
-            (directory/path.name).write_bytes(path.read_bytes())
-        old=Path(self.temp.name)/'legacy.sqlite3'
-        migrate(old,directory)
-        with closing(sqlite3.connect(old)) as con,con:
-            con.execute("INSERT INTO resources VALUES ('parking','https://airport.example/parking','public')")
-            con.execute("INSERT INTO cards(topic,title,answer,updated_at) VALUES ('Парковка','Оплата парковки','Сайт {parking}',0)")
-        db=Database(old)
-        row=db.one('SELECT * FROM resources')
-        self.assertEqual((row['key'],row['label']),('parking','Оплата парковки'))
-        self.assertEqual(db.cards()[0]['answer'],'Сайт {parking}')
 
     def test_navigation_only_announces_active_flight_restrictions(self):
         client,_,page,_=self.editor()
         for phrase in ('Обычный режим','РАБОЧЕЕ МЕСТО','Локальное рабочее место','Ответы при ограничениях полётов'):
             self.assertNotIn(phrase,page)
-        self.db.set_settings({'cover_mode':'true'})
-        self.assertIn('Ответы при ограничениях полётов',client.get('/cards').text)
+        self.assertNotIn('cover_mode',self.db.settings())
+        self.assertNotIn('name="mode"',client.get('/cards/new').text)
 
     def test_bot_resumes_only_after_staff_action(self):
         self.accept()
@@ -682,7 +629,8 @@ class SystemTests(unittest.TestCase):
         self.accept()
         self.card()
         row=self.message()
-        self.assertEqual(json.loads(row['keyboard'])['buttons'],[])
+        self.assertTrue(json.loads(row['keyboard'])['inline'])
+        self.assertEqual(json.loads(row['keyboard'])['buttons'][0][0]['action']['label'],'Оценить помощь')
         self.engine.deliver(Transport())
         self.assertEqual(self.message('/оператор')['outcome'],'handoff')
 
@@ -801,6 +749,7 @@ class SystemTests(unittest.TestCase):
     def test_staff_history_does_not_hide_newer_incoming_even_before_longpoll(self):
         sync,api,ticket,reply=self.staff_sync_fixture()
         api.messages.getHistory.return_value={'items':[dict(peer_id=11,from_id=11,conversation_message_id=27,date=1003),reply]}
+        self.assertTrue(sync.sync_ticket(ticket))
         self.assertFalse(sync.sync_ticket(ticket))
         self.assertEqual(self.db.one('SELECT status FROM tickets')['status'],'open')
 
@@ -860,21 +809,31 @@ class SystemTests(unittest.TestCase):
         output=io.BytesIO(); book.save(output); book.close()
         return output.getvalue()
 
-    def test_simple_import_renamed_file_does_not_duplicate_or_overwrite(self):
-        raw=self.simple_excel([['Парковка','Как оплатить?','Первый утверждённый ответ про оплату.','parking','Где оплатить?\nЧем оплатить?','Для парковки']])
+    def test_simple_import_renamed_file_updates_existing_answer_as_draft(self):
+        raw=self.simple_excel([['Парковка','Как оплатить?','Первый утверждённый ответ про оплату.','Где оплатить?\nЧем оплатить?']])
         self.assertEqual(import_workbook(self.db,raw,'one.xlsx')['added'],1)
         repeated=import_workbook(self.db,raw,'one.xlsx')
         self.assertEqual(repeated['added'],0)
         self.assertEqual(repeated['skipped_existing'],1)
-        changed=self.simple_excel([['Парковка','Другой вопрос','Другой текст не должен затереть предыдущий.','parking']])
-        self.assertEqual(import_workbook(self.db,changed,'renamed.xlsx')['skipped_existing'],1)
+        changed=self.simple_excel([['Парковка','Как оплатить?','Другой текст не должен затереть предыдущий.']])
+        self.assertEqual(import_workbook(self.db,changed,'renamed.xlsx')['updated'],1)
         card=self.db.cards()[0]
-        self.assertEqual(card['answer'],'Первый утверждённый ответ про оплату.')
+        self.assertEqual(card['answer'],'Другой текст не должен затереть предыдущий.')
+        self.assertEqual(len(self.db.all('SELECT * FROM card_versions')),2)
         self.assertEqual(len(json.loads(card['question_variants'])),2)
         self.assertEqual(card['status'],'draft')
 
+    def test_simple_import_recognizes_cards_previously_imported_with_code(self):
+        self.card(topic='Парковка',title='Как оплатить?',source_key='simple:code:parking')
+        raw=self.simple_excel([['Парковка','Как оплатить?','Не перезаписывать сохраненный ответ.']])
+        report=import_workbook(self.db,raw,'new.xlsx')
+        self.assertEqual((report['added'],report['updated']),(0,1))
+        client=authenticated_client(self.cfg,self.db)
+        preview=client.post('/import',data={'csrf':'test'},files={'file':('new.xlsx',raw,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')})
+        self.assertIn('Без изменений',preview.text)
+
     def test_simple_import_rejects_formulas_duplicates_and_missing_topic(self):
-        for rows in ([['Тема','Вопрос','=1+1']], [['','Вопрос','Ответ']], [['Тема','Вопрос','Ответ','code'],['Другая','Вопрос 2','Ответ','code']]):
+        for rows in ([['Тема','Вопрос','=1+1']], [['','Вопрос','Ответ']], [['Тема','Вопрос','Ответ'],['Тема','Вопрос','Другой ответ']]):
             with self.assertRaises(ValueError):
                 inspect_workbook(self.simple_excel(rows),'test.xlsx')
         self.assertEqual(self.db.cards(),[])

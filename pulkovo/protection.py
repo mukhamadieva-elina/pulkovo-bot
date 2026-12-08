@@ -35,7 +35,7 @@ def take_token(con, bucket, capacity, seconds, now):
 
 
 def record_limit(con, peer, reason, now):
-    con.execute('INSERT INTO protection_events(peer_id,reason,last_at) VALUES (?,?,?) ON CONFLICT(peer_id,reason) DO UPDATE SET count=count+1,last_at=excluded.last_at', (peer, reason, now))
+    con.execute('INSERT INTO protection_events(peer_id,reason,last_at) VALUES (?,?,?) ON CONFLICT(peer_id,reason) DO UPDATE SET count=protection_events.count+1,last_at=excluded.last_at', (peer, reason, now))
     last = con.execute('SELECT max(notice_at) FROM protection_events WHERE peer_id=?', (peer,)).fetchone()[0]
     if last and now-last < 60:
         return False
@@ -46,7 +46,7 @@ def record_limit(con, peer, reason, now):
 def admit(con, peer, control, human_mode, now):
     # Consent withdrawal is applied by ingress even if a repeated command is
     # suppressed here. Service commands have their own small reserve.
-    service = control.get('action') in ('agree', 'decline', 'revoke', 'operator', 'feedback')
+    service = control.get('action') in ('agree', 'decline', 'revoke', 'operator', 'feedback', 'feedback_open')
     key = f'control:{peer}' if service else f'incoming:{peer}'
     capacity = 6 if service else 12
     reason = ''
@@ -72,7 +72,7 @@ class Protection:
     def reserve_ai(self, peer):
         now = time.time()
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             if not take_token(con, f'ai:{peer}', 30, 3600, now):
                 return 'user_ai_budget'
             if not take_token(con, 'ai:global', 300, 3600, now):
@@ -81,7 +81,7 @@ class Protection:
 
     def notice(self, peer, reason):
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             return record_limit(con, peer, reason, time.time())
 
     def state(self, peer):

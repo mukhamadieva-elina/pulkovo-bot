@@ -1,7 +1,7 @@
+from db_support import database_url
 import csv
 import io
 import json
-import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -13,8 +13,7 @@ from fastapi.testclient import TestClient
 from pulkovo.config import Config
 from pulkovo.db import Database
 from pulkovo.engine import Engine
-from pulkovo.feedback import Feedback, DELAY, COOLDOWN, QUESTION, survey_keyboard
-from pulkovo.migrations import migrate
+from pulkovo.feedback import Feedback, COOLDOWN, QUESTION, survey_keyboard
 from pulkovo.operator import OperatorInbox, control_label
 from pulkovo.statistics import MOSCOW, automation_summary, feedback_report
 from pulkovo.web import create_app
@@ -28,8 +27,8 @@ class FeedbackFixture(unittest.TestCase):
         self.now = datetime(2026, 11, 8, 12, tzinfo=MOSCOW).timestamp()
         clock = patch('time.time', side_effect=lambda: self.now)
         clock.start(); self.addCleanup(clock.stop)
-        self.db = Database(Path(folder.name)/'test.sqlite3')
-        self.cfg = Config(self.db.path, group_id=123, external_user_data=True, admin_password='test', secret_key='test')
+        self.db = Database(database_url(self))
+        self.cfg = Config(self.db.dsn,data_directory=Path(folder.name), group_id=123, external_user_data=True, admin_password='test', secret_key='test')
         self.db.set_settings({'consent_version': 'v1', 'consent_ready': 'true'})
         self.db.conversation(11)
         self.db.record_consent(11, 11, 'accepted', 'consent')
@@ -68,7 +67,8 @@ class FeedbackFixture(unittest.TestCase):
         if legacy:
             self.db.execute("UPDATE feedback_surveys SET rating_scale='binary',text=? WHERE id=?",
                 ('Как вы оцениваете помощь бота?\n\nВыберите «Хорошо» или «Плохо».', self.survey()['id']))
-        self.now += DELAY
+        self.message('Оценить помощь',payload={'action':'feedback_open','token':self.survey()['token']})
+        self.now+=1
         self.assertTrue(self.service.deliver(self.transport, self.engine))
         return self.survey()
 
@@ -77,14 +77,14 @@ class FeedbackFixture(unittest.TestCase):
 
 
 class FeedbackDeliveryTests(FeedbackFixture):
-    def test_sends_after_exactly_one_hour_with_five_inline_buttons(self):
+    def test_sends_immediately_after_completion_with_five_inline_buttons(self):
         self.message()
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
+        self.now+=3600
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
+        self.message('Спасибо')
         self.transport.send.reset_mock()
-        self.now += DELAY-1
-        self.assertFalse(self.service.deliver(self.transport, self.engine))
-        self.transport.send.assert_not_called()
-        self.now += 1
-        self.assertTrue(self.service.deliver(self.transport, self.engine))
+        self.assertTrue(self.service.deliver(self.transport,self.engine))
         peer, text, raw, random_id = self.transport.send.call_args.args
         self.assertEqual((peer, text, random_id), (11, QUESTION, self.survey()['random_id']))
         keys = json.loads(raw)
@@ -111,34 +111,31 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.assertIsNone(self.survey())
         self.ai.route.assert_not_called()
 
-    def test_thanks_after_answer_restarts_timer(self):
+    def test_thanks_after_answer_arms_immediately(self):
         self.message(); original = self.survey()
         self.now += 1200
         self.message('Спасибо')
         self.assertEqual(self.survey()['id'], original['id'])
-        self.assertEqual(self.survey()['due_at'], self.now+DELAY)
-        self.now += DELAY-1
-        self.assertFalse(self.service.deliver(self.transport, self.engine))
-        self.now += 1
+        self.assertEqual(self.survey()['due_at'], self.now)
         self.assertTrue(self.service.deliver(self.transport, self.engine))
 
-    def test_new_question_restarts_timer_before_processing_and_supersedes_answer(self):
-        self.message(); old = self.survey()
+    def test_new_question_disarms_completion_and_supersedes_answer(self):
+        self.message(); self.message('Спасибо'); old = self.survey()
         self.now += 1200
         self.receive()
-        self.assertEqual(self.survey()['due_at'], self.now+DELAY)
-        self.now += DELAY
+        self.assertEqual(self.survey()['due_at'], self.now)
+        self.now += 3600
         self.assertFalse(self.service.deliver(self.transport, self.engine))
         self.engine.process(self.engine.claim()); self.engine.deliver(self.transport)
         self.assertNotEqual(old['id'], self.survey()['id'])
-        self.assertEqual(self.survey()['due_at'], self.now+DELAY)
+        self.assertEqual(self.survey()['due_at'], self.now)
         self.assertEqual(self.db.one('SELECT status FROM feedback_surveys WHERE id=?', (old['id'],))['status'], 'cancelled')
 
     def test_clarification_cancels_invitation(self):
         self.message(); self.now += 30
         self.message(outcome='clarify')
         self.assertEqual(self.survey()['status'], 'cancelled')
-        self.now += DELAY
+        self.now += 3600
         self.assertFalse(self.service.deliver(self.transport, self.engine))
 
     def test_handoff_and_return_do_not_rearm_old_answer(self):
@@ -146,7 +143,7 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.message('/оператор')
         self.assertEqual(self.survey()['reason'], 'handoff')
         self.db.resume(11)
-        self.now += DELAY
+        self.now += 3600
         self.assertFalse(self.service.deliver(self.transport, self.engine))
 
     def test_staff_reply_and_admin_reply_cancel_pending(self):
@@ -171,27 +168,27 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.assertEqual(self.db.one("SELECT count(*) n FROM feedback_surveys WHERE status='pending'")['n'], 0)
 
     def test_consent_version_change_blocks_due_survey(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         self.db.set_settings({'consent_version': 'v2'})
         self.assertFalse(self.service.deliver(self.transport, self.engine))
         self.assertEqual(self.survey()['reason'], 'dialogue_changed')
 
     def test_once_per_24_hours_even_after_more_answers(self):
         first = self.send_survey()
-        self.now += 1; self.message(); self.now += DELAY
+        self.now += 1; self.message(); self.message('Спасибо'); self.now += 1
         self.assertFalse(self.service.deliver(self.transport, self.engine))
-        self.assertEqual(self.survey()['reason'], 'daily_limit')
-        self.now = first['sent_at']+COOLDOWN-DELAY
-        self.message(); self.now += DELAY
+        self.assertEqual(self.db.one('SELECT count(*) n FROM feedback_surveys')["n"],1)
+        self.now = first['sent_at']+COOLDOWN
+        self.message(); self.message('Спасибо'); self.now += 1
         self.assertTrue(self.service.deliver(self.transport, self.engine))
 
     def test_stale_invitation_after_downtime_is_not_sent(self):
-        self.message(); self.now += COOLDOWN
+        self.message(); self.message('Спасибо'); self.now += COOLDOWN
         self.assertFalse(self.service.deliver(self.transport, self.engine))
         self.assertEqual(self.survey()['reason'], 'stale_invitation')
 
     def test_missed_incoming_or_history_failure_defers_invitation(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         self.transport.api.messages.getHistory.side_effect = None
         self.transport.api.messages.getHistory.return_value = {'items': [dict(peer_id=11, from_id=11, conversation_message_id=50, date=int(self.now))]}
         self.assertFalse(self.service.deliver(self.transport, self.engine))
@@ -204,14 +201,14 @@ class FeedbackDeliveryTests(FeedbackFixture):
 
     def test_unseen_staff_or_unknown_outgoing_prevents_survey(self):
         for admin in (99, None):
-            self.message(); self.now += DELAY
+            self.message(); self.message('Спасибо'); self.now += 1
             self.transport.api.messages.getHistory.side_effect = None
             self.transport.api.messages.getHistory.return_value = {'items': [dict(peer_id=11, from_id=-123, date=int(self.now), admin_author_id=admin)]}
             self.assertFalse(self.service.deliver(self.transport, self.engine))
             self.assertEqual(self.survey()['status'], 'cancelled')
 
     def test_activity_during_history_preflight_cancels_send(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         def history(**kwargs):
             items = self.history(**kwargs)
             self.receive('А где терминал?')
@@ -222,7 +219,7 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.transport.send.assert_not_called()
 
     def test_technical_retries_use_same_random_id_and_never_handoff(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         self.transport.send.reset_mock()
         self.transport.send.side_effect = RuntimeError('timeout')
         for _ in range(3):
@@ -234,7 +231,7 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.assertEqual(self.transport.send.call_count, 3)
 
     def test_lost_send_response_reconciles_without_repeat(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         self.transport.send.side_effect = RuntimeError('lost response')
         self.assertFalse(self.service.deliver(self.transport, self.engine))
         self.transport.send.reset_mock()
@@ -246,23 +243,23 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.assertEqual(self.survey()['vk_message_id'], 999)
 
     def test_failed_attempt_cooldown_applies_to_new_answer(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         self.transport.send.side_effect = RuntimeError('ambiguous')
         self.service.deliver(self.transport, self.engine)
         self.transport.send.side_effect = None
-        self.now += 1; self.message(); self.now += DELAY
+        self.now += 1; self.message(); self.message('Спасибо'); self.now += 1
         self.assertFalse(self.service.deliver(self.transport, self.engine))
-        self.assertEqual(self.survey()['reason'], 'daily_limit')
+        self.assertEqual(self.db.one('SELECT count(*) n FROM feedback_surveys')["n"],1)
 
     def test_pending_survives_restart_and_is_claimed_only_once(self):
-        self.message(); self.now += DELAY
-        restarted = Feedback(Database(self.db.path))
+        self.message(); self.message('Спасибо'); self.now += 1
+        restarted = Feedback(Database(self.db.dsn))
         with ThreadPoolExecutor(max_workers=2) as pool:
             claims = list(pool.map(lambda _: restarted._claim(self.now), range(2)))
         self.assertEqual(sum(bool(c) for c in claims), 1)
 
     def test_interrupted_claim_is_recovered_after_lease(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         self.assertIsNotNone(self.service._claim(self.now))
         self.assertFalse(self.service.deliver(self.transport, self.engine))
         self.now += 301
@@ -279,7 +276,7 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.db.set_settings({'feedback_enabled': 'false'})
         self.message()
         self.db.set_settings({'feedback_enabled': 'true'})
-        Database(self.db.path)
+        Database(self.db.dsn)
         self.assertIsNone(self.survey())
 
     def test_survey_is_recognized_as_bot_message_and_appears_in_history(self):
@@ -361,7 +358,7 @@ class FeedbackVoteTests(FeedbackFixture):
     def test_rating_does_not_restart_another_pending_invitation(self):
         old = self.send_survey()
         self.now += COOLDOWN
-        self.message(); current = self.survey()
+        self.message(); self.message('Спасибо'); current = self.survey()
         self.now += 600
         self.message('5 ⭐', payload=self.payload(old))
         self.assertEqual(self.survey()['due_at'], current['due_at'])
@@ -369,7 +366,7 @@ class FeedbackVoteTests(FeedbackFixture):
         self.assertTrue(self.service.deliver(self.transport, self.engine))
 
     def test_vote_confirms_lost_send_and_ack_failure_does_not_handoff(self):
-        self.message(); self.now += DELAY
+        self.message(); self.message('Спасибо'); self.now += 1
         self.transport.send.side_effect = RuntimeError('lost response')
         self.service.deliver(self.transport, self.engine)
         self.assertIsNone(self.survey()['sent_at'])
@@ -400,7 +397,7 @@ class FeedbackVoteTests(FeedbackFixture):
                 self.ai.reset_mock()
                 row = self.message(f'{n} ⭐', payload=self.payload(survey, n))
                 self.assertEqual(row['outcome'], 'feedback')
-                restarted = Database(self.db.path)
+                restarted = Database(self.db.dsn)
                 saved = restarted.one('SELECT * FROM feedback_surveys WHERE id=?', (survey['id'],))
                 self.assertEqual(saved['rating_stars'], n)
                 self.assertIsNone(saved['rating'])
@@ -434,7 +431,9 @@ class FeedbackVoteTests(FeedbackFixture):
 
 class FeedbackStatisticsTests(FeedbackFixture):
     def add_survey(self, sent_at, rating=None, *, legacy=False):
-        self.message()
+        # Report fixtures intentionally contain multiple invitations per day.
+        with patch('pulkovo.feedback.COOLDOWN',0):
+            self.message()
         survey = self.survey()
         legacy = legacy or rating in ('good', 'bad')
         self.db.execute("UPDATE feedback_surveys SET status='sent',sent_at=?,rating=?,rating_stars=?,rating_scale=?,rated_at=? WHERE id=?",
@@ -560,70 +559,6 @@ class FeedbackStatisticsTests(FeedbackFixture):
         self.assertEqual(self.survey()['status'], 'cancelled')
         client.post('/settings', data={'csrf': 'test', 'consent_ready': 'on', 'feedback_enabled': 'on'})
         self.assertEqual(self.db.setting('feedback_enabled'), 'true')
-
-
-class FeedbackMigrationTests(unittest.TestCase):
-    def test_upgrade_preserves_votes_and_uncertain_deliveries_and_converts_unsent_only(self):
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            old_sql = folder/'old-sql'; old_sql.mkdir()
-            for path in (Path(__file__).parent.parent/'pulkovo/sql').glob('*.sql'):
-                if path.name < '014':
-                    (old_sql/path.name).write_bytes(path.read_bytes())
-            db_path = folder/'old.sqlite3'
-            migrate(db_path, old_sql)
-            # Each active survey belongs to a different user, as in production.
-            cases = [
-                ('sent', 1, 100, 100, 'good'),
-                ('sent', 1, 100, 100, None),
-                ('pending', 0, None, None, None),
-                ('pending', 1, 100, None, None),
-                ('sending', 1, 100, None, None),
-                ('failed', 3, 100, None, None),
-                ('cancelled', 0, None, None, None),
-                ('sent', 1, 100, 100, 'bad'),
-            ]
-            old_text = 'Как вы оцениваете помощь бота?\n\nВыберите «Хорошо» или «Плохо».'
-            con = sqlite3.connect(db_path)
-            try:
-                with con:
-                    for ident, (status, attempts, attempted, sent, rating) in enumerate(cases, 1):
-                        con.execute('INSERT INTO conversations(peer_id,user_id,updated_at) VALUES (?,?,100)', (ident, ident))
-                        con.execute("INSERT INTO requests(id,event_key,peer_id,user_id,input_type,random_id,created_at,updated_at) VALUES (?,?,?,?,'text',?,100,100)", (ident, f'question-{ident}', ident, ident, ident))
-                        con.execute("""INSERT INTO feedback_surveys
-                            (id,peer_id,request_id,generation,activity_request_id,last_activity_at,due_at,token,random_id,text,status,
-                             attempts,attempted_at,sent_at,rating,rated_at,created_at,updated_at)
-                            VALUES (?,?,?,0,?,100,3700,?,?,?,?,?,?,?,?,?,100,100)""",
-                            (ident, ident, ident, ident, f'token-{ident}', 100+ident, old_text, status, attempts, attempted, sent, rating, 120 if rating else None))
-            finally:
-                con.close()
-            db = Database(db_path)
-            self.assertEqual(migrate(db_path), [])
-            self.assertTrue(list((folder/'backups').glob('*.sqlite3')))
-            self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
-            for ident, case in enumerate(cases, 1):
-                row = db.one('SELECT * FROM feedback_surveys WHERE id=?', (ident,))
-                self.assertEqual((row['status'], row['attempts'], row['attempted_at'], row['sent_at'], row['rating']), case)
-                self.assertEqual((row['token'], row['random_id']), (f'token-{ident}', 100+ident))
-                self.assertIsNone(row['rating_stars'])
-                self.assertEqual(row['rating_scale'], 'stars' if ident == 3 else 'binary')
-                self.assertEqual(row['text'], QUESTION if ident == 3 else old_text)
-            service = Feedback(db)
-            self.assertEqual(service.vote(2, dict(token='token-2', rating='bad')), 'accepted')
-            self.assertEqual(service.vote(1, dict(token='token-1', rating='bad')), 'duplicate')
-            # A click can confirm an old delivery whose API response was lost.
-            self.assertEqual(service.vote(4, dict(token='token-4', rating='good')), 'accepted')
-            self.assertEqual(db.one('SELECT rating FROM feedback_surveys WHERE id=4')['rating'], 'good')
-            self.assertEqual(service.vote(3, dict(token='token-3', rating=5)), 'invalid')
-            db.execute("UPDATE feedback_surveys SET sent_at=200,status='sent' WHERE id=3")
-            self.assertEqual(service.vote(3, dict(token='token-3', rating=5)), 'accepted')
-            for sql in ("UPDATE feedback_surveys SET rating_stars=0 WHERE id=3",
-                        "UPDATE feedback_surveys SET rating_stars=6 WHERE id=3",
-                        "UPDATE feedback_surveys SET rating_stars=1.5 WHERE id=3",
-                        "UPDATE feedback_surveys SET rating='good' WHERE id=3",
-                        "UPDATE feedback_surveys SET rating_stars=5 WHERE id=1"):
-                with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
-                    db.execute(sql)
 
 
 if __name__ == '__main__':

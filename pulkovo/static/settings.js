@@ -2,9 +2,8 @@
   const form = document.querySelector('[data-settings-form]');
   if (!form) return;
   const output = form.querySelector('[data-consent-preview]');
-  const intro = form.querySelector('[data-session-intro-preview]');
   const status = form.querySelector('[data-consent-preview-status]');
-  const fields = ['session_intro', 'consent_text', 'consent_url'];
+  const fields = ['consent_text', 'consent_url'];
   let timer;
   let active;
   let revision = 0;
@@ -27,7 +26,6 @@
       const result = await response.json();
       if (version !== revision) return;
       output.textContent = result.text;
-      intro.textContent = result.session_intro;
       notice(result.warning || '');
     } catch (error) {
       if (error.name !== 'AbortError' && version === revision) {

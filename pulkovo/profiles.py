@@ -10,7 +10,7 @@ class ProfileSync:
     def refresh(self):
         now=time.time()
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             ids=[r['user_id'] for r in con.execute('SELECT DISTINCT c.user_id FROM conversations c LEFT JOIN vk_profiles p ON p.user_id=c.user_id WHERE c.user_id>0 AND c.user_id<2000000000 AND coalesce(p.updated_at,0)<? AND coalesce(p.last_checked_at,0)<? ORDER BY c.user_id LIMIT 100',(now-86400,now-300))]
             con.executemany('INSERT INTO vk_profiles(user_id,last_checked_at) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET last_checked_at=excluded.last_checked_at',[(ident,now) for ident in ids])
         if not ids:

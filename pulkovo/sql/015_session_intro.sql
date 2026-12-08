@@ -1,1 +1,0 @@
-ALTER TABLE requests ADD COLUMN intro_text TEXT NOT NULL DEFAULT '';

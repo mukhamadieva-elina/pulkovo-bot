@@ -1,3 +1,4 @@
+from db_support import database_url
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,16 +6,14 @@ from pathlib import Path
 from pulkovo.config import Config
 from pulkovo.db import Database
 from pulkovo.operator import OperatorInbox
-from pulkovo.web import create_app
-from fastapi.testclient import TestClient
 from web_client import authenticated_client
 
 
 class TicketHistoryTests(unittest.TestCase):
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
-        self.db=Database(Path(temp.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,admin_password='test',secret_key='test')
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(temp.name),admin_password='test',secret_key='test')
         self.db.conversation(11)
         self.db.record_consent(11,11,'accepted','consent')
         self.inbox=OperatorInbox(self.db)
@@ -26,7 +25,7 @@ class TicketHistoryTests(unittest.TestCase):
         self.second_handoff=self.message('Второе обращение сотруднику',250)
         self.after=self.message('Сообщение после завершения',500)
         for ident,request_id,start,end in [(1,self.old_handoff,150,200),(2,self.second_handoff,250,400)]:
-            self.db.execute("INSERT INTO tickets(id,peer_id,request_id,reason,status,created_at,closed_at) VALUES (?,11,?,'user_requested_operator','closed',?,?)",(ident,request_id,start,end))
+            self.assertEqual(self.db.execute("INSERT INTO tickets(peer_id,request_id,reason,status,created_at,closed_at) VALUES (11,?,'user_requested_operator','closed',?,?)",(request_id,start,end)),ident)
             self.db.execute("INSERT INTO operator_outbox(client_key,peer_id,ticket_id,basis_request_id,text,staff_name,random_id,status,created_at,updated_at) VALUES (?,11,?,?,?,'Сотрудник',?,'cancelled',?,?)",(f'cancelled-{ident}',ident,request_id,f'Отменённый ответ {ident}',ident,start+5,start+5))
         for ident,at in [(1,160),(2,300),(3,510)]:
             self.db.execute('INSERT INTO staff_replies(event_key,peer_id,vk_cmid,admin_id,text,created_at,updated_at) VALUES (?,11,?,99,?,?,?)',(f'staff-{ident}',ident,f'Ответ сотрудника {ident}',at,at))

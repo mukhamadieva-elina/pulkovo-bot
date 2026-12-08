@@ -53,3 +53,9 @@ def consent_configured(settings):
         and valid_consent_url(settings.get("consent_url", "").strip())
         and len(consent_message(settings, include_intro=True)) <= 3500
     )
+
+
+def is_typed_decline(text):
+    value=unicodedata.normalize('NFKC',text).strip().casefold()
+    return len(value)<=100 and bool(re.fullmatch(
+        r'(?:не соглас(?:ен|на)|отказываюсь(?: от обработки(?: персональных данных)?)?|не даю согласие)[.!\s]*',value))

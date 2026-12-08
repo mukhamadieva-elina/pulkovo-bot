@@ -1,8 +1,7 @@
-import sqlite3
+from db_support import database_url
 import tempfile
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,18 +10,15 @@ import requests
 from pulkovo.config import Config
 from pulkovo.db import Database
 from pulkovo.engine import Engine
-from pulkovo.migrations import migrate
 from pulkovo.profiles import ProfileSync
-from pulkovo.web import create_app
-from fastapi.testclient import TestClient
 from web_client import authenticated_client
 
 
 class TicketProfileTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
-        self.db=Database(Path(self.temp.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,group_id=123,secret_key='secret',admin_password='test')
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(self.temp.name),group_id=123,secret_key='secret',admin_password='test')
         self.engine=Engine(self.db,None,self.cfg)
         self.db.conversation(11)
         self.db.set_settings({'consent_version':'v1'})
@@ -110,19 +106,3 @@ class TicketProfileTests(unittest.TestCase):
             self.assertIn('VK ID: 11',page)
             self.assertIn('https://vk.com/id11',page)
             self.assertNotIn('<script>Иванова</script>',page)
-
-    def test_migration_backfills_each_closed_ticket_with_its_own_topic(self):
-        folder=Path(self.temp.name)/'old-sql';folder.mkdir()
-        source=Path(__file__).parent.parent/'pulkovo/sql'
-        for file in source.glob('00[1-5]_*.sql'):
-            (folder/file.name).write_bytes(file.read_bytes())
-        path=Path(self.temp.name)/'old.sqlite3';migrate(path,folder)
-        with closing(sqlite3.connect(path)) as con,con:
-            for ident,date,topic in [(1,100,'Парковка'),(2,200,None),(3,300,'Багаж'),(4,400,None)]:
-                con.execute("INSERT INTO requests(id,event_key,peer_id,user_id,input_type,random_id,created_at,updated_at,topic) VALUES (?,?,11,11,'text',?,?,?,?)",(ident,str(ident),ident,date,date,topic))
-            con.execute("INSERT INTO tickets(id,peer_id,request_id,reason,status,created_at,closed_at) VALUES (1,11,2,'user_requested_operator','closed',200,250)")
-            con.execute("INSERT INTO tickets(id,peer_id,request_id,reason,status,created_at,closed_at) VALUES (2,11,4,'clarification_limit','closed',400,450)")
-        db=Database(path)
-        rows=db.all('SELECT topic,topic_request_id,status FROM tickets ORDER BY id')
-        self.assertEqual([(r['topic'],r['topic_request_id'],r['status']) for r in rows],[('Парковка',1,'closed'),('Багаж',3,'closed')])
-        self.assertTrue(list((path.parent/'backups').glob('*.sqlite3')))

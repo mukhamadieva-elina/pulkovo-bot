@@ -71,13 +71,11 @@ _RESULTS = """
               ('thanks','greeting','farewell','consent_required','consent_accepted','consent_revoked')
           AND coalesce(r.reason,'')!='consent_declined'
           AND coalesce(r.outcome,'') NOT LIKE 'feedback%'
-          AND coalesce(json_extract(
-              CASE WHEN json_valid(r.payload) THEN r.payload ELSE '{}' END,
-              '$.action'),'') NOT IN ('agree','decline','revoke','feedback')
+          AND coalesce(json_action(r.payload),'') NOT IN ('agree','decline','revoke','feedback','feedback_open')
     )
 """
-_COUNTS = """coalesce(sum(result='bot'),0) automated,
-               coalesce(sum(result='human'),0) handed_off,
+_COUNTS = """coalesce(sum(CASE WHEN result='bot' THEN 1 ELSE 0 END),0) automated,
+               coalesce(sum(CASE WHEN result='human' THEN 1 ELSE 0 END),0) handed_off,
                count(result) total"""
 
 
@@ -92,11 +90,10 @@ def automation_summary(db, since, until):
 
 
 def automation_report(db, since, until):
-    # Group in SQLite, returning at most one row per day. Use ZoneInfo rather
+    # Group in the database, returning at most one row per day. Use ZoneInfo rather
     # than the database host's timezone, including for historical date ranges.
     with db.connect() as con:
-        con.create_function('moscow_day', 1, lambda value: datetime.fromtimestamp(value, MOSCOW).date().isoformat(), deterministic=True)
-        found = con.execute(_RESULTS + 'SELECT moscow_day(created_at) day, ' + _COUNTS + ' FROM results WHERE result IS NOT NULL GROUP BY day', (since, until)).fetchall()
+        found = con.execute(_RESULTS + 'SELECT moscow_day(created_at) AS day, ' + _COUNTS + ' FROM results WHERE result IS NOT NULL GROUP BY day', (since, until)).fetchall()
     by_day = {row['day']: dict(row) for row in found}
     totals = dict(automated=0, handed_off=0, total=0)
     for row in by_day.values():
@@ -127,11 +124,10 @@ def feedback_percent(row):
 def feedback_report(db, since, until):
     # Cohort by invitation date. Later votes update that invitation's day.
     with db.connect() as con:
-        con.create_function('moscow_day', 1, lambda value: datetime.fromtimestamp(value, MOSCOW).date().isoformat(), deterministic=True)
-        found = con.execute("""SELECT moscow_day(sent_at) day, count(*) sent,
-            coalesce(sum(rating_stars=1),0) stars_1, coalesce(sum(rating_stars=2),0) stars_2,
-            coalesce(sum(rating_stars=3),0) stars_3, coalesce(sum(rating_stars=4),0) stars_4,
-            coalesce(sum(rating_stars=5),0) stars_5
+        found = con.execute("""SELECT moscow_day(sent_at) AS day, count(*) sent,
+            coalesce(sum(CASE WHEN rating_stars=1 THEN 1 ELSE 0 END),0) stars_1, coalesce(sum(CASE WHEN rating_stars=2 THEN 1 ELSE 0 END),0) stars_2,
+            coalesce(sum(CASE WHEN rating_stars=3 THEN 1 ELSE 0 END),0) stars_3, coalesce(sum(CASE WHEN rating_stars=4 THEN 1 ELSE 0 END),0) stars_4,
+            coalesce(sum(CASE WHEN rating_stars=5 THEN 1 ELSE 0 END),0) stars_5
             FROM feedback_surveys WHERE rating_scale='stars' AND sent_at>=? AND sent_at<? GROUP BY day""", (since, until)).fetchall()
     by_day = {row['day']: dict(row) for row in found}
     empty = dict(sent=0, stars_1=0, stars_2=0, stars_3=0, stars_4=0, stars_5=0)

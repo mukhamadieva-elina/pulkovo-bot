@@ -18,10 +18,9 @@ def main():
     sub.add_parser("init-config")
     sub.add_parser("migrate")
     sub.add_parser("purge")
+    sub.add_parser("reset-admin-password",help="Сбросить пароль admin на сервере и завершить сеансы")
     imp=sub.add_parser("import")
     imp.add_argument("file",type=Path)
-    backup=sub.add_parser("backup")
-    backup.add_argument("file",type=Path)
     evaluate=sub.add_parser("evaluate")
     evaluate.add_argument("dataset",type=Path)
     evaluate.add_argument("--strategy",choices=["full","lexical","local"],default="full")
@@ -31,7 +30,7 @@ def main():
         path=ROOT/".env"
         path.touch(exist_ok=True)
         current=dotenv_values(path)
-        defaults={"ADMIN_PASSWORD":secrets.token_urlsafe(18),"ADMIN_SECRET_KEY":secrets.token_hex(32),"DATABASE_PATH":"data/bot.sqlite3","ADMIN_PORT":"8080","GIGACHAT_MODEL":"GigaChat-2-Pro","ALLOW_EXTERNAL_USER_DATA":"false"}
+        defaults={"ADMIN_PASSWORD":secrets.token_urlsafe(18),"ADMIN_SECRET_KEY":secrets.token_hex(32),"DATABASE_URL":"postgresql://pulkovo@127.0.0.1:55432/pulkovo","APP_DATA_DIR":"data","ADMIN_PORT":"8080","GIGACHAT_MODEL":"GigaChat-2-Pro","ALLOW_EXTERNAL_USER_DATA":"false"}
         for key,value in defaults.items():
             if not current.get(key):
                 set_key(path,key,value,quote_mode="always")
@@ -39,18 +38,20 @@ def main():
         print("Настройки созданы. Пароль находится в ADMIN_PASSWORD файла .env; значения секретов скрыты.")
         return
     config=Config.load()
-    db=Database(config.database)
+    db=Database(config.database_url)
     if args.command=="migrate":
         for row in db.all("SELECT version FROM schema_migrations ORDER BY version"):
             print(row["version"])
+    elif args.command=="reset-admin-password":
+        from getpass import getpass
+        from .auth import AdminAccount
+        try:
+            AdminAccount(db,config.admin_password).reset_password(getpass('Новый пароль: '),getpass('Повторите пароль: '))
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        print('Пароль admin изменен. Все сеансы завершены.')
     elif args.command=="import":
         print(json.dumps(import_workbook(db,args.file.read_bytes(),args.file.name),ensure_ascii=False,indent=2))
-    elif args.command=="backup":
-        if args.file.exists():
-            raise SystemExit("Файл резервной копии уже существует; выберите новое имя.")
-        args.file.parent.mkdir(parents=True,exist_ok=True)
-        db.backup(args.file)
-        print("Резервная копия создана.")
     elif args.command=="purge":
         db.purge()
         print("Содержание старых обработанных сообщений очищено; агрегатные метаданные сохранены.")
@@ -74,8 +75,12 @@ def main():
                 raise SystemExit("В тесте указана отсутствующая опубликованная карточка: " + case["expected_title"])
             start=time.monotonic()
             selected=retriever.select(case["text"],cards,int(db.setting("search_limit")))
-            decision=ai.route(case["text"],selected) if ai else None
-            rows.append({"case":case.get("id",len(rows)+1),"candidate_count":len(selected),"retrieval_hit":None if expected is None else expected in {c["id"] for c in selected},"correct":None if not decision else decision["action"]==case["expected_action"] and (expected is None or decision.get("card_id")==expected),"decision":decision,"elapsed_ms":round((time.monotonic()-start)*1000)})
+            decision=ai.route(case["text"],selected,case.get('history')) if ai else None
+            correct=None if not decision else (
+                decision['action'] in (case['expected_action'] if isinstance(case['expected_action'],list) else [case['expected_action']])
+                and (expected is None or decision.get('card_id')==expected)
+                and ('expected_scope' not in case or decision.get('answer_scope')==case['expected_scope']))
+            rows.append({"case":case.get("id",len(rows)+1),"candidate_count":len(selected),"retrieval_hit":None if expected is None else expected in {c["id"] for c in selected},"correct":correct,"decision":decision,"elapsed_ms":round((time.monotonic()-start)*1000)})
         print(json.dumps({"strategy":args.strategy,"live":args.live,"cases":rows,"correct":sum(r["correct"] is True for r in rows),"total":len(rows)},ensure_ascii=False,indent=2))
 
 

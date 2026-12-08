@@ -15,6 +15,8 @@ def control_label(payload):
         return ''
     if not isinstance(data,dict) or not isinstance(data.get('action'),str):
         return ''
+    if data['action']=='feedback_open':
+        return 'Оценить помощь'
     if data['action']=='feedback':
         stars=star_rating(data.get('rating'))
         if stars is not None:
@@ -40,7 +42,7 @@ class OperatorInbox:
                 return self.revision(peer_id,connection)
         parts=[]
         for query in (
-            "SELECT human_mode,generation,bot_paused_until,bot_paused_until>CAST(strftime('%s','now') AS REAL) FROM conversations WHERE peer_id=?",
+            'SELECT human_mode,generation,bot_paused_until,bot_paused_until>db_epoch() FROM conversations WHERE peer_id=?',
             'SELECT reason,count,last_at FROM protection_events WHERE peer_id=? ORDER BY reason',
             'SELECT id,status,note,topic_version,auto_close_paused,closure_reason,last_staff_reply_at FROM tickets WHERE peer_id=? ORDER BY id',
             'SELECT p.updated_at FROM conversations c LEFT JOIN vk_profiles p ON p.user_id=c.user_id WHERE c.peer_id=?',
@@ -60,7 +62,7 @@ class OperatorInbox:
         if not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',client_key):
             raise ValueError('Обновите страницу перед отправкой.')
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             old=con.execute('SELECT * FROM operator_outbox WHERE client_key=?',(client_key,)).fetchone()
             if old:
                 if old['peer_id']!=peer_id or old['text']!=text:
@@ -68,15 +70,14 @@ class OperatorInbox:
                 return old['id']
             if self.revision(peer_id,con)!=expected_revision:
                 raise ValueError('Переписка изменилась. Проверьте новые сообщения перед отправкой; ваш текст сохранён в поле ответа.')
-            latest=con.execute("""SELECT * FROM requests WHERE peer_id=? AND coalesce(json_extract(
-                CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.action'),'')!='feedback' ORDER BY id DESC LIMIT 1""",(peer_id,)).fetchone()
+            latest=con.execute("SELECT * FROM requests WHERE peer_id=? AND coalesce(json_action(payload),'') NOT IN ('feedback','feedback_open') ORDER BY id DESC LIMIT 1",(peer_id,)).fetchone()
             if not latest or not 0<peer_id<2_000_000_000:
                 raise ValueError('Нет личного диалога для отправки ответа.')
             if con.execute("SELECT 1 FROM operator_outbox WHERE peer_id=? AND status IN ('pending','sending','failed')",(peer_id,)).fetchone():
                 raise ValueError('Предыдущий ответ ещё не отправлен. Дождитесь отправки или отмените его.')
             now=time.time()
             ensure_session(con,peer_id,now)
-            con.execute("INSERT OR IGNORE INTO tickets(peer_id,request_id,reason,status,created_at) VALUES (?,?,'staff_joined','open',?)",(peer_id,latest['id'],now))
+            con.execute("INSERT INTO tickets(peer_id,request_id,reason,status,created_at) VALUES (?,?,'staff_joined','open',?) ON CONFLICT DO NOTHING",(peer_id,latest['id'],now))
             ticket=con.execute("SELECT * FROM tickets WHERE peer_id=? AND status IN ('open','waiting_user')",(peer_id,)).fetchone()
             self.db._refresh_ticket_topics(con,peer_id)
             con.execute('UPDATE conversations SET human_mode=1,generation=generation+1,updated_at=? WHERE peer_id=?',(now,peer_id))
@@ -107,11 +108,11 @@ class OperatorInbox:
         sent_at=int(message.get('date') or time.time())
         self.db.staff_replied(row['peer_id'],f"operator:{row['id']}",0,cmid,sent_at,text=row['text'],source='admin',staff_name=row['staff_name'],basis_request_id=row['basis_request_id'])
         message_id=int(message.get('id') or 0)
-        self.db.execute("UPDATE operator_outbox SET status='sent',vk_message_id=max(vk_message_id,?),vk_cmid=max(vk_cmid,?),error='',updated_at=? WHERE id=? AND (status!='sent' OR vk_message_id<? OR vk_cmid<?)",(message_id,cmid,time.time(),row['id'],message_id,cmid))
+        self.db.execute("UPDATE operator_outbox SET status='sent',vk_message_id=greatest(vk_message_id,?),vk_cmid=greatest(vk_cmid,?),error='',updated_at=? WHERE id=? AND (status!='sent' OR vk_message_id<? OR vk_cmid<?)",(message_id,cmid,time.time(),row['id'],message_id,cmid))
 
     def deliver(self, api):
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             row=con.execute("SELECT * FROM operator_outbox WHERE (status='pending' AND (attempts=0 OR updated_at<?)) OR (status='sending' AND updated_at<?) ORDER BY id LIMIT 1",(time.time()-10,time.time()-90)).fetchone()
             if not row:
                 return False
@@ -136,7 +137,7 @@ class OperatorInbox:
 
     def control(self, peer_id, ident, action):
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             row=con.execute('SELECT * FROM operator_outbox WHERE id=? AND peer_id=?',(ident,peer_id)).fetchone()
             if not row or row['status'] not in ('failed','pending'):
                 raise ValueError('Ответ уже отправлен или отправляется. Обновите страницу.')
@@ -167,7 +168,8 @@ class OperatorInbox:
         for row in rows:
             attachments=json.loads(row['attachments'])
             action=control_label(row['payload'])
-            result.append(dict(id=f"request-{row['id']}",author='Пассажир',kind='user',text=row['text'] or action or ('' if attachments else 'Текст не сохранён'),control=bool(action and not row['text']),attachments=attachments,created_at=row['vk_date'] or row['created_at'],status='',cmid=row['vk_cmid']))
+            if row['input_type']!='service':
+                result.append(dict(id=f"request-{row['id']}",author='Пассажир',kind='user',text=row['text'] or action or ('' if attachments else 'Текст не сохранён'),control=bool(action and not row['text']),attachments=attachments,created_at=row['vk_date'] or row['created_at'],status='',cmid=row['vk_cmid']))
             if row['reply'] and row['status']=='sent' and row['updated_at']<=end:
                 result.append(dict(id=f"bot-{row['id']}",author='Бот',kind='bot',text=row['reply'],attachments=[],created_at=row['updated_at'],status='sent',cmid=0))
         for row in self.db.all('SELECT * FROM staff_replies WHERE peer_id=?'+bounds+' ORDER BY created_at DESC LIMIT 100',params):

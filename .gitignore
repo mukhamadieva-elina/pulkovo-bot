@@ -9,3 +9,10 @@ data/
 .pytest_cache/
 *.sqlite3*
 outputs/
+!.env.docker.example
+deploy/secrets/
+deploy/certs/
+backups/
+*.dump
+deploy/wheels/*.whl
+output/

@@ -1,3 +1,4 @@
+from db_support import database_url
 import csv
 import io
 import json
@@ -68,8 +69,8 @@ class StatisticsPeriodTests(unittest.TestCase):
 class DailyStatisticsTests(unittest.TestCase):
     def setUp(self):
         folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup)
-        self.db=Database(Path(folder.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,admin_password='test',secret_key='test')
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(folder.name),admin_password='test',secret_key='test')
         with patch('pulkovo.web.time.time',return_value=NOW):
             self.client=authenticated_client(self.cfg,self.db)
         self.addCleanup(self.client.close)

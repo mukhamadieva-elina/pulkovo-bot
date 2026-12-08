@@ -1,0 +1,10 @@
+# Optional access for bot.py/admin.py launched on the developer's computer.
+# Server deployments use compose.yaml alone and do not publish PostgreSQL.
+services:
+  postgres:
+    networks: [database, local]
+    ports:
+      - '127.0.0.1:${POSTGRES_LOCAL_PORT:-55432}:5432'
+
+networks:
+  local:

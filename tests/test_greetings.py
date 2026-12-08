@@ -1,3 +1,4 @@
+from db_support import database_url
 import json
 import tempfile
 import unittest
@@ -18,8 +19,8 @@ class GreetingTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.db = Database(Path(folder.name) / 'test.sqlite3')
-        self.cfg = Config(self.db.path, external_user_data=True, group_id=123,
+        self.db = Database(database_url(self))
+        self.cfg = Config(self.db.dsn,data_directory=Path(folder.name), external_user_data=True, group_id=123,
                           admin_password='test', secret_key='test')
         self.db.set_settings({'consent_version': 'v1', 'consent_ready': 'true'})
         self.db.conversation(11)
@@ -73,7 +74,7 @@ class GreetingTests(unittest.TestCase):
         self.assertEqual(self.ai.mock_calls, [])
 
     def test_greeting_does_not_need_external_processing_enabled(self):
-        self.engine.config = Config(self.db.path, external_user_data=False)
+        self.engine.config = Config(self.db.dsn,data_directory=self.cfg.data_dir, external_user_data=False)
         self.assertEqual(self.process()['reply'], GREETING_TEXT)
         self.assertEqual(self.ai.mock_calls, [])
 
@@ -142,7 +143,7 @@ class GreetingTests(unittest.TestCase):
         text='Здравствуйте! Напишите вопрос о багаже или рейсе.'
         client.post('/settings',data={'csrf':'test','consent_ready':'on','session_intro':text})
         self.assertEqual(self.db.setting('consent_version'),'v1')
-        restarted=Database(self.db.path)
+        restarted=Database(self.db.dsn)
         self.engine=Engine(restarted,self.ai,self.cfg)
         self.assertEqual(self.process()['reply'],text)
         with patch('pulkovo.web.GigaChat') as ai:
@@ -196,7 +197,7 @@ class GreetingTests(unittest.TestCase):
         self.process(); self.engine.deliver(self.transport)
         self.process('Спасибо'); self.engine.deliver(self.transport)
         self.assertEqual(self.db.history(11), [])
-        self.engine = Engine(Database(self.db.path), self.ai, self.cfg)
+        self.engine = Engine(Database(self.db.dsn), self.ai, self.cfg)
         self.answer_card()
         self.assertFalse(self.process('Почему задержали рейс?')['reply'].startswith('Здравствуйте'))
 
@@ -236,8 +237,12 @@ class GreetingTests(unittest.TestCase):
         self.transport.reset_mock()
         self.engine.deliver(self.transport)
         self.transport.send.assert_not_called()
-        self.assertEqual(self.db.one('SELECT status FROM requests WHERE id=?', (row['id'],))['status'], 'cancelled')
+        notice=self.db.one('SELECT status,outcome FROM requests WHERE id=?', (row['id'],))
+        self.assertEqual((notice['status'],notice['outcome']), ('ready','handoff'))
         self.assertEqual(self.db.one('SELECT reason FROM tickets')['reason'], 'state_changed_before_send')
+        self.engine.deliver(self.transport)
+        self.assertIn(self.db.setting('handoff_text'),self.transport.send.call_args.args[1])
+        self.assertNotIn('https://example.org/old',self.transport.send.call_args.args[1])
 
     def test_removes_only_a_standalone_leading_greeting(self):
         for opening in ('Здравствуйте! ', 'Добрый день.\n\n', 'Доброе утро! ', 'Привет! ', 'Здравствуйте\n'):

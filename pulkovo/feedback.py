@@ -1,4 +1,4 @@
-"""Persistent, optional feedback invitations after an hour of silence."""
+"""Optional feedback via an answer button or a completed consultation."""
 
 import json
 import logging
@@ -6,9 +6,10 @@ import secrets
 import time
 from .sessions import record_delivery, close_after_rating
 
-DELAY = 60 * 60
 COOLDOWN = 24 * 60 * 60
-QUESTION = 'Как вы оцениваете помощь бота?\n\nВыберите от 1 до 5 звезд: 1 — совсем не помог, 5 — полностью помог.'
+QUESTION = """Удалось помочь с Вашим вопросом?
+
+Оцените помощь бота от 1 до 5 ⭐: 1 — совсем не помог, 5 — полностью помог."""
 
 
 def star_rating(value):
@@ -28,7 +29,7 @@ def survey_options(survey):
 def is_feedback_payload(payload):
     try:
         data = json.loads(payload) if isinstance(payload, str) else payload
-        return isinstance(data, dict) and data.get('action') == 'feedback'
+        return isinstance(data, dict) and data.get('action') in ('feedback','feedback_open')
     except (TypeError, ValueError):
         return False
 
@@ -47,7 +48,7 @@ def cancel_pending(con, peer_id, reason):
 def record_activity(con, peer_id, request_id, now):
     # A request already in flight cannot safely be re-armed under the same ID.
     con.execute("UPDATE feedback_surveys SET status='cancelled',reason='new_activity',updated_at=? WHERE peer_id=? AND status='sending'", (now, peer_id))
-    con.execute("UPDATE feedback_surveys SET activity_request_id=?,last_activity_at=?,due_at=?,retry_at=0,updated_at=? WHERE peer_id=? AND status='pending'", (request_id, now, now+DELAY, now, peer_id))
+    con.execute("UPDATE feedback_surveys SET completion_request_id=NULL,activity_request_id=?,last_activity_at=?,due_at=?,retry_at=0,updated_at=? WHERE peer_id=? AND status='pending'", (request_id, now, now, now, peer_id))
 
 
 def survey_keyboard(survey):
@@ -64,17 +65,42 @@ class Feedback:
         self.db = db
         self.vote_checks = {}
 
+    def offer_keyboard(self,request,raw=None):
+        """The invitation token is published with the answer, activated on delivery."""
+        peer=request['peer_id']
+        if self.db.setting('feedback_enabled')!='true' or not self.db.allowed(peer):
+            return raw
+        if self.db.one("SELECT 1 FROM feedback_surveys WHERE peer_id=? AND coalesce(sent_at,attempted_at)>?",(peer,time.time()-COOLDOWN)):
+            return raw
+        if self.db.one("SELECT 1 FROM tickets t JOIN requests r ON r.id=t.request_id WHERE r.session_id=?",(request.get('session_id'),)):
+            return raw
+        keys=json.loads(raw) if raw else {'inline':True,'buttons':[]}
+        keys['inline']=True
+        keys['one_time']=False
+        keys['buttons'].append([{'action':{'type':'text','label':'Оценить помощь',
+            'payload':json.dumps({'action':'feedback_open','token':secrets.token_urlsafe(24)})},'color':'secondary'}])
+        return json.dumps(keys,ensure_ascii=False)
+
+    def open(self,peer,token):
+        with self.db.connect() as con:
+            con.lock_writes()
+            row=con.execute("SELECT * FROM feedback_surveys WHERE peer_id=? AND token=? AND status='pending'",(peer,token)).fetchone()
+            if not row or self._eligible(con,row,time.time()):
+                return False
+            con.execute('UPDATE feedback_surveys SET completion_request_id=activity_request_id,due_at=?,retry_at=0,updated_at=? WHERE id=?',(time.time(),time.time(),row['id']))
+            return True
+
     def record_bot_delivery(self, request, *, now=None):
         """Commit delivery and arm/cancel the invitation in one transaction."""
         now = time.time() if now is None else now
         peer = request['peer_id']
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             con.execute("UPDATE requests SET status='sent',send_attempts=send_attempts+1,updated_at=? WHERE id=?", (now, request['id']))
             if not request['outcome'].startswith('feedback'):
                 record_delivery(con,request['id'],now)
             if request['outcome'] in ('thanks', 'farewell'):
-                con.execute("UPDATE feedback_surveys SET activity_request_id=?,last_activity_at=?,due_at=?,updated_at=? WHERE peer_id=? AND generation=? AND status='pending'", (request['id'], now, now+DELAY, now, peer, request['ai_generation']))
+                con.execute("UPDATE feedback_surveys SET completion_request_id=?,activity_request_id=?,last_activity_at=?,due_at=?,updated_at=? WHERE peer_id=? AND generation=? AND status='pending'", (request['id'], request['id'], now, now, now, peer, request['ai_generation']))
                 return
             if request['outcome'].startswith('feedback'):
                 return
@@ -86,17 +112,24 @@ class Feedback:
             enabled = con.execute("SELECT value FROM settings WHERE key='feedback_enabled'").fetchone()
             if not enabled or enabled[0] != 'true' or state['human_mode'] or state['bot_paused_until']>now or state['generation'] != request['ai_generation']:
                 return
+            token=None
+            for buttons in json.loads(request['keyboard'] or '{}').get('buttons',[]):
+                for button in buttons:
+                    payload=json.loads(button['action'].get('payload','{}'))
+                    if payload.get('action')=='feedback_open':
+                        token=payload.get('token')
+            if not token:
+                return
             random_id = message_random_id(con)
-            latest = con.execute("""SELECT max(id) FROM requests WHERE peer_id=? AND coalesce(json_extract(
-                CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.action'),'')!='feedback'""", (peer,)).fetchone()[0]
-            con.execute("""INSERT OR IGNORE INTO feedback_surveys
+            latest = con.execute("SELECT max(id) FROM requests WHERE peer_id=? AND coalesce(json_action(payload),'') NOT IN ('feedback','feedback_open')", (peer,)).fetchone()[0]
+            con.execute("""INSERT INTO feedback_surveys
                 (peer_id,request_id,generation,activity_request_id,last_activity_at,due_at,token,random_id,text,created_at,updated_at,rating_scale)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,'stars')""", (peer, request['id'], state['generation'], latest, now, now+DELAY, secrets.token_urlsafe(24), random_id, QUESTION, now, now))
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,'stars') ON CONFLICT DO NOTHING""", (peer, request['id'], state['generation'], latest, now, now, token, random_id, QUESTION, now, now))
 
     def vote(self, peer_id, payload, *, now=None):
         now = time.time() if now is None else now
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             return self._vote(con, peer_id, payload, now)
 
     def _vote(self, con, peer_id, payload, now, *, close=True):
@@ -168,7 +201,7 @@ class Feedback:
                             close=False
                     payload = {'action':'feedback','token':token,'rating':data.get('rating')}
                     with self.db.connect() as con:
-                        con.execute('BEGIN IMMEDIATE')
+                        con.lock_writes()
                         if con.execute('SELECT 1 FROM requests WHERE event_key=?',(key,)).fetchone():
                             continue
                         result = self._vote(con, peer, payload, item['date'], close=close)
@@ -195,15 +228,14 @@ class Feedback:
             return 'dialogue_changed'
         if now-survey['last_activity_at'] >= COOLDOWN:
             return 'stale_invitation'
-        latest = con.execute("""SELECT * FROM requests WHERE peer_id=? AND coalesce(json_extract(
-            CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.action'),'')!='feedback' ORDER BY id DESC LIMIT 1""", (survey['peer_id'],)).fetchone()
+        latest = con.execute("SELECT * FROM requests WHERE peer_id=? AND coalesce(json_action(payload),'') NOT IN ('feedback','feedback_open') ORDER BY id DESC LIMIT 1", (survey['peer_id'],)).fetchone()
         if not latest or latest['id'] != survey['activity_request_id']:
             return 'new_activity'
         if latest['status'] in ('pending', 'processing', 'ready', 'sending'):
             return 'wait'
         if latest['status'] != 'sent' or latest['outcome'] not in ('answer', 'thanks', 'farewell'):
             return 'not_a_final_answer'
-        if con.execute("SELECT 1 FROM requests WHERE peer_id=? AND status IN ('pending','processing','ready','sending')", (survey['peer_id'],)).fetchone():
+        if con.execute("SELECT 1 FROM requests WHERE peer_id=? AND status IN ('pending','processing','ready','sending') AND coalesce(json_action(payload),'') NOT IN ('feedback','feedback_open')", (survey['peer_id'],)).fetchone():
             return 'wait'
         if con.execute("SELECT 1 FROM operator_outbox WHERE peer_id=? AND status IN ('pending','sending','failed')", (survey['peer_id'],)).fetchone():
             return 'dialogue_changed'
@@ -213,11 +245,11 @@ class Feedback:
 
     def _claim(self, now):
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             # Recover a worker interrupted after claiming, without losing the
             # stable random_id. VK calls have a much shorter network timeout.
             con.execute("UPDATE feedback_surveys SET status='pending' WHERE status='sending' AND updated_at<?", (now-300,))
-            rows = con.execute("SELECT * FROM feedback_surveys WHERE status='pending' AND due_at<=? AND retry_at<=? ORDER BY due_at,id LIMIT 100", (now, now)).fetchall()
+            rows = con.execute("SELECT * FROM feedback_surveys WHERE status='pending' AND completion_request_id IS NOT NULL AND due_at<=? AND retry_at<=? ORDER BY due_at,id LIMIT 100", (now, now)).fetchall()
             for row in rows:
                 reason = self._eligible(con, row, now)
                 if reason:
@@ -280,12 +312,12 @@ class Feedback:
             self.db.execute("UPDATE feedback_surveys SET status='cancelled',reason=?,updated_at=? WHERE id=?", (reason, now, survey['id']))
             return False
         with self.db.connect() as con:
-            con.execute('BEGIN IMMEDIATE')
+            con.lock_writes()
             current = con.execute('SELECT * FROM feedback_surveys WHERE id=?', (survey['id'],)).fetchone()
             if current['status'] != 'sending':
                 return False
             reason = self._eligible(con, current, now)
-            if reason or current['due_at'] > now:
+            if reason or current['completion_request_id'] is None or current['due_at'] > now:
                 con.execute("UPDATE feedback_surveys SET status='cancelled',reason=?,updated_at=? WHERE id=?", (reason or 'new_activity', now, survey['id']))
                 return False
             if current['attempts'] >= 3:

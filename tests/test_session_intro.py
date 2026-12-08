@@ -54,7 +54,7 @@ class SessionIntroTests(FeedbackFixture):
         self.transport.send.side_effect=RuntimeError('offline')
         self.engine.deliver(self.transport)
         self.now+=11
-        self.engine=Engine(Database(self.db.path),self.ai,self.cfg)
+        self.engine=Engine(Database(self.db.dsn),self.ai,self.cfg)
         self.transport.send.side_effect=None
         self.engine.deliver(self.transport)
         self.assertEqual({call.args[1] for call in self.transport.send.call_args_list},{first['reply']})
@@ -72,7 +72,10 @@ class SessionIntroTests(FeedbackFixture):
         self.transport.send.reset_mock()
         self.engine.deliver(self.transport)
         self.transport.send.assert_not_called()
-        self.assertEqual(self.db.one('SELECT status FROM requests WHERE id=?',(next_request['id'],))['status'],'cancelled')
+        notice=self.db.one('SELECT status,outcome FROM requests WHERE id=?',(next_request['id'],))
+        self.assertEqual((notice['status'],notice['outcome']),('ready','handoff'))
+        self.engine.deliver(self.transport)
+        self.assertIn(self.db.setting('handoff_text'),self.transport.send.call_args.args[1])
 
 
 class NewChatIntroTests(FeedbackFixture):
@@ -127,7 +130,7 @@ class NewChatIntroTests(FeedbackFixture):
         self.transport.send.side_effect=RuntimeError('offline')
         self.engine.deliver(self.transport)
         self.now+=11
-        self.engine=Engine(Database(self.db.path),self.ai,self.cfg)
+        self.engine=Engine(Database(self.db.dsn),self.ai,self.cfg)
         self.transport.send.side_effect=None
         self.engine.deliver(self.transport)
         self.assertEqual({call.args[1] for call in self.transport.send.call_args_list},

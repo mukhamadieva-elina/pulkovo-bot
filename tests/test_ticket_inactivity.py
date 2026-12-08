@@ -1,3 +1,4 @@
+from db_support import database_url
 import tempfile
 import threading
 import time
@@ -12,8 +13,6 @@ from pulkovo.db import Database
 from pulkovo.engine import Engine
 from pulkovo.operator import OperatorInbox
 from pulkovo.vk_staff import StaffReplySync
-from pulkovo.web import create_app
-from fastapi.testclient import TestClient
 from web_client import authenticated_client
 
 
@@ -21,8 +20,8 @@ class TicketInactivityTests(unittest.TestCase):
     def setUp(self):
         folder=tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.db=Database(Path(folder.name)/'test.sqlite3')
-        self.config=Config(self.db.path,group_id=123,admin_password='test',secret_key='test')
+        self.db=Database(database_url(self))
+        self.config=Config(self.db.dsn,data_directory=Path(folder.name),group_id=123,admin_password='test',secret_key='test')
         self.engine=Engine(self.db,None,self.config)
         self.db.set_settings({'consent_version':'v1','consent_ready':'true'})
         self.db.conversation(11)

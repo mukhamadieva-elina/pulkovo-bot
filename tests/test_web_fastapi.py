@@ -1,3 +1,4 @@
+from db_support import database_url
 import asyncio
 import base64
 import html
@@ -30,8 +31,8 @@ def csrf(page):
 class FastAPIWebTests(unittest.TestCase):
     def setUp(self):
         folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup)
-        self.cfg=Config(Path(folder.name)/'test.sqlite3',admin_password='test-password',secret_key='test-secret')
-        self.db=Database(self.cfg.database)
+        self.cfg=Config(database_url(self),data_directory=Path(folder.name),admin_password='test-password',secret_key='test-secret')
+        self.db=Database(self.cfg.database_url)
         self.app=create_app(self.cfg,self.db)
         self.client=TestClient(self.app,follow_redirects=False)
         self.addCleanup(self.client.close)
@@ -106,8 +107,7 @@ class FastAPIWebTests(unittest.TestCase):
         initial=re.search(r'<p[^>]*data-consent-preview>(.*?)</p>',page,re.S)[1]
         self.assertEqual(html.unescape(initial),consent_message(before))
         self.assertNotIn(before['session_intro'],html.unescape(initial))
-        intro_preview=re.search(r'<p[^>]*data-session-intro-preview>(.*?)</p>',page,re.S)[1]
-        self.assertEqual(html.unescape(intro_preview),before['session_intro'])
+        self.assertNotIn('data-session-intro-preview',page)
         draft=dict(session_intro='Здравствуйте! ✈️\nНовое приветствие.',
             consent_text='Условия обработки <данных>.',consent_url='https://airport.example/terms')
         response=self.client.post('/settings/consent-preview',data={'csrf':csrf(page),**draft})
@@ -143,11 +143,12 @@ class FastAPIWebTests(unittest.TestCase):
             self.assertEqual(result.status_code,200)
             self.assertIn('Где оплатить?',result.text)
             self.assertEqual(len(self.db.cards()),attempt)
-            result=self.client.post('/import/commit',data={'csrf':token})
+            import_token=re.search(r'name="import_token" value="([^"]+)"',result.text)[1]
+            result=self.client.post('/import/commit',data={'csrf':token,'import_token':import_token})
             self.assertEqual(result.status_code,303)
             self.assertEqual(result.headers['location'],'/cards')
             self.assertEqual(len(self.db.cards()),1)
-            self.assertEqual(list((self.cfg.database.parent/'imports').glob('*.xlsx')),[])
+            self.assertEqual(list((self.cfg.data_dir/'imports').glob('*.xlsx')),[])
         self.assertEqual(self.db.cards()[0]['status'],'draft')
         page=self.client.get('/cards').text
         self.assertIn('Все новые карточки',page)
@@ -202,11 +203,11 @@ class FastAPIWebTests(unittest.TestCase):
 class FastAPIConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_slow_ai_preview_does_not_block_queue_polling(self):
         with tempfile.TemporaryDirectory() as folder:
-            cfg=Config(Path(folder)/'test.sqlite3',admin_password='test',secret_key='test')
-            db=Database(cfg.database)
+            cfg=Config(database_url(self),data_directory=Path(folder),admin_password='test',secret_key='test')
+            db=Database(cfg.database_url)
             card_id=db.save_card(dict(topic='Тема',title='Вопрос',answer='Ответ',status='published',reviewed=1))
             app=create_app(cfg,db)
-            signed=TimestampSigner(cfg.secret_key).sign(base64.b64encode(json.dumps({'authenticated':True,'csrf':'test'}).encode())).decode()
+            signed=TimestampSigner(cfg.secret_key).sign(base64.b64encode(json.dumps({'authenticated':True,'auth_version':1,'csrf':'test'}).encode())).decode()
             started=threading.Event();release=threading.Event()
             def route(*args):
                 started.set();release.wait(5)
@@ -214,7 +215,7 @@ class FastAPIConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://testserver',cookies={'pulkovo_admin':signed}) as client:
                 with patch('pulkovo.web.GigaChat') as ai:
                     ai.return_value.route.side_effect=route
-                    preview=asyncio.create_task(client.post('/preview',data={'csrf':'test','synthetic':'on','action':'ai','text':'Вопрос'}))
+                    preview=asyncio.create_task(client.post('/preview',data={'csrf':'test','action':'ai','text':'Вопрос'}))
                     try:
                         self.assertTrue(await asyncio.to_thread(started.wait,2))
                         result=await asyncio.wait_for(client.get('/queue/state'),2)

@@ -1,6 +1,5 @@
 """Запуск VK Long Poll. Админка запускается отдельно: python admin.py."""
 
-import fcntl
 import json
 import logging
 import threading
@@ -21,6 +20,7 @@ from pulkovo.attachments import normalize_attachments
 from pulkovo.profiles import ProfileSync
 from pulkovo.feedback import Feedback
 from pulkovo.sessions import expire_sessions
+from pulkovo.vk_marks import ConversationMarkSync
 
 
 class VKSession(requests.Session):
@@ -42,7 +42,8 @@ class VKTransport:
 
     def mark_human(self, peer_id):
         try:
-            self.api.messages.markAsImportantConversation(peer_id=peer_id,important=1)
+            # Importance follows database ownership through ConversationMarkSync.
+            # Do not let a delayed delivery re-add it after return to the bot.
             self.api.messages.markAsAnsweredConversation(peer_id=peer_id,answered=0)
         except Exception:
             logging.warning("Метка VK не установлена; обращение сохранено в очереди админки.")
@@ -53,7 +54,7 @@ def main():
     config = Config.load()
     if not config.vk_token or not config.group_id:
         raise SystemExit("Заполните VK_TOKEN и VK_GROUP_ID в .env")
-    db = Database(config.database)
+    db = Database(config.database_url)
     if config.external_user_data:
         if not config.gigachat_key:
             raise SystemExit("Заполните GIGACHAT_AUTH_TOKEN в .env")
@@ -61,11 +62,15 @@ def main():
             raise SystemExit("Настройте и включите текст согласия в админке. Ссылка необязательна.")
         if not db.cards(eligible=True):
             raise SystemExit("Опубликуйте хотя бы одну публичную карточку для текущего режима.")
-    lock_file = open(config.database.parent / "bot.lock","w")
-    try:
-        fcntl.flock(lock_file,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise SystemExit("Бот уже запущен для этой базы.")
+    import signal
+    def terminate(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
+    with db.bot_lock(stop_on_disconnect=True):
+        run_workers(config, db)
+
+
+def run_workers(config, db):
     db.execute("UPDATE requests SET status='pending' WHERE status='processing'")
     db.execute("UPDATE requests SET status='ready' WHERE status='sending'")
     db.execute("UPDATE operator_outbox SET status='pending' WHERE status='sending'")
@@ -90,6 +95,17 @@ def main():
                 stop.wait(2)
 
     ingress = Engine(db,None,config)
+
+    def sync_marks():
+        sync = ConversationMarkSync(db,vk_session(config).get_api(),config.group_id)
+        while not stop.is_set():
+            try:
+                sync.sync_pending(stop)
+            except Exception:
+                logging.error('Ошибка синхронизации отметок VK; повтор в следующем цикле.')
+            stop.wait(5)
+
+    threading.Thread(target=sync_marks,name='vk-conversation-marks',daemon=True).start()
 
     def sync_staff():
         sync = StaffReplySync(db,Engine(db,None,config),vk_session(config).get_api())
@@ -169,7 +185,6 @@ def main():
             logging.info("Остановка бота…")
         finally:
             stop.set()
-            lock_file.close()
 
 
 if __name__ == "__main__":

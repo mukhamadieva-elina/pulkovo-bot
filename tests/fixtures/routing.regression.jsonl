@@ -10,3 +10,10 @@
 {"id":"general-cabin-items","text":"Что можно провозить в ручной клади?","expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?"}
 {"id":"general-allowed-items","text":"Что можно перевезти в самолете?","expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?"}
 {"id":"specific-cabin-liquids","text":"Сколько жидкости можно взять в ручную кладь?","expected_action":"answer","expected_title":"Можно провезти в ручной клади жидкость?"}
+{"id":"hairdryer-general-guidance","text":"Еще вопрос, могу ли я брать с собой фен в ручную кладь?","expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?","expected_scope":"general"}
+{"id":"iron-general-guidance","text":"Можно ли взять утюг в ручную кладь?","expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?","expected_scope":"general"}
+{"id":"hairdryer-after-razor","text":"А фен можно?","history":[{"text":"Можно взять бритвенный станок в ручную кладь?","reply":"Бритвенные станки не запрещены к провозу в ручной клади."}],"expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?","expected_scope":"general"}
+{"id":"razor-exact-answer","text":"Можно взять бритвенный станок в ручную кладь?","expected_action":"answer","expected_title":"Кассета для бритья","expected_scope":"exact"}
+{"id":"shampoo-exact-category","text":"Могу ли я взять шампунь в ручную кладь?","expected_action":"answer","expected_title":"Можно провезти в ручной клади жидкость?","expected_scope":"exact"}
+{"id":"general-question-reference-rules","text":"Что можно провозить в ручной клади?","expected_action":"answer","expected_title":"Что нельзя перевозить в самолете?","expected_scope":"general"}
+{"id":"food-not-rest","text":"Где можно поесть блинов в аэропорту?","expected_action":["clarify","handoff"],"expected_title":null}

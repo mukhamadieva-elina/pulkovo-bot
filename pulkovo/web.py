@@ -24,8 +24,9 @@ from itsdangerous import BadSignature, URLSafeSerializer
 from .ai import AIError, GigaChat
 from .db import Database
 from .dialogue_rules import SESSION_INTRO, THANKS_TEXT, FAREWELL_TEXT, is_greeting, is_thanks, is_farewell
+from .moderation import COURTESY_TEXT, analyze
 from .consent import consent_message, valid_consent_url
-from .importer import import_workbook, inspect_workbook, template_workbook
+from .importer import import_workbook, preview_workbook, template_workbook
 from .search import searcher
 from .resources import display_answer, resource_keys, answer_parts
 from .flights import answer_query
@@ -34,10 +35,12 @@ from .topics import topic_label
 from .operator import OperatorInbox
 from .statistics import MOSCOW, PERIODS, automation_report, feedback_report, statistics_period
 from .attachments import safe_image_url, IMAGE_DOMAINS, ATTACHMENT_LABELS
-from .routing import handoff_reason, needs_full_catalog
+from .passenger_intents import wants_staff, emergency, emergency_reply
+from .routing import handoff_reason, needs_full_catalog, selected_cards, selections, combined_reply
 from .protection import Protection
+from .auth import AdminAccount
 
-LABELS = {"answer":"Готовый ответ","clarify":"Уточнение","handoff":"Передано сотруднику","human_mode":"Ожидает сотрудника","consent_required":"Ожидает согласия","consent_accepted":"Согласие получено","consent_revoked":"Согласие отозвано","pending":"В очереди","processing":"Обработка","ready":"К отправке","sending":"Отправка","sent":"Отправлено","failed":"Ошибка отправки","cancelled":"Отменено","done":"Обработано","draft":"Черновик","published":"Опубликована","disabled":"Отключена","public":"Публичная","internal":"Для сотрудников","any":"Всегда","normal":"Обычный режим","cover":"КОВЁР","open":"Ожидает","closed":"Закрыто","complaint":"Жалоба","no_matching_answer":"Ответ не найден","user_requested_operator":"Запрос сотрудника","consent_declined":"Отказ от ИИ","consent_not_configured":"Согласие ещё не настроено","external_processing_not_enabled":"Передача в ИИ выключена","no_published_cards":"Нет опубликованных ответов","processing_error":"Ошибка обработки","clarification_limit":"Лимит уточнений","unsupported_attachment":"Неподдерживаемое вложение"}
+LABELS = {"answer":"Готовый ответ","clarify":"Уточнение","handoff":"Передано сотруднику","human_mode":"Ожидает сотрудника","consent_required":"Ожидает согласия","consent_accepted":"Согласие получено","consent_revoked":"Согласие отозвано","pending":"В очереди","processing":"Обработка","ready":"К отправке","sending":"Отправка","sent":"Отправлено","failed":"Ошибка отправки","cancelled":"Отменено","done":"Обработано","draft":"Черновик","published":"Опубликована","disabled":"Отключена","public":"Публичная","internal":"Для сотрудников","any":"Всегда","open":"Ожидает","closed":"Закрыто","complaint":"Жалоба","no_matching_answer":"Ответ не найден","user_requested_operator":"Запрос сотрудника","consent_declined":"Отказ от ИИ","consent_not_configured":"Согласие ещё не настроено","external_processing_not_enabled":"Передача в ИИ выключена","no_published_cards":"Нет опубликованных ответов","processing_error":"Ошибка обработки","clarification_limit":"Лимит уточнений","unsupported_attachment":"Неподдерживаемое вложение"}
 
 
 LABELS.update({"delivery_failed":"Не удалось отправить ответ", "state_changed_before_send":"Ответ отменён после изменения настроек или карточки", "empty_message":"Нет текста или поддерживаемого изображения", "accepted":"Получено", "declined":"Отказ", "revoked":"Отозвано", "unknown":"Не получено", "awaiting_operator":"Ожидает сотрудника"})
@@ -46,22 +49,38 @@ LABELS.update({'thanks':'Благодарность','acknowledge':'Ответ �
 LABELS['greeting']='Приветствие'
 LABELS['farewell']='Прощание'
 LABELS['awaiting_photo_question']='Ожидает вопроса к фотографии'
+LABELS['profanity']='Нецензурная лексика без вопроса'
+LABELS['general_guidance']='Общая информация: точного ответа в базе нет'
+LABELS['courtesy']='Напоминание о вежливости'
+LABELS['staff_timeout']='Сотрудник не ответил за 24 часа'
+LABELS['feedback_open']='Запрос оценки'
+LABELS['feedback_unavailable']='Опрос уже завершен или неактуален'
+LABELS['processing_unavailable']='Не удалось обработать вопрос'
+LABELS['ai_temporarily_unavailable']='Временный сбой ИИ, диалог остается у бота'
 LABELS.update({'feedback':'Оценка помощи бота','feedback_duplicate':'Оценка уже сохранена','feedback_invalid':'Недействительная оценка'})
 LABELS.update({'inactivity':'Закрыто по неактивности','manual':'Завершено сотрудником'})
-LABELS.update({'normal':'Без ограничений полётов','cover':'При ограничениях полётов (КОВЁР)'})
-LABELS.update({'staff_action_required':'Нужно действие сотрудника','answer_not_helpful':'Готовый ответ не помог','unsafe_request':'Нужна помощь сотрудника по безопасности','out_of_scope':'Вопрос вне тематики','card_requires_staff':'Карточка требует участия сотрудника','bot_paused':'Автоответы отключены','rate_limited':'Сработал лимит сообщений','input_rejected':'Сообщение обработано защитой','message_rate':'Слишком частые сообщения','dialogue_backlog':'Много сообщений в ожидании','queue_capacity':'Очередь заполнена','message_size':'Слишком длинное сообщение','instruction_attempt':'Попытка изменить правила бота','user_ai_budget':'Лимит обработки пользователя','global_ai_budget':'Общий лимит обработки'})
+LABELS.update({'off_topic':'Вопрос вне тематики','emergency_child':'Срочно: потерялся ребенок','emergency_safety':'Срочно: безопасность','reaction':'Реакция','attachment_help':'Нужен текст или фото','staff_action_required':'Нужно действие сотрудника','answer_not_helpful':'Готовый ответ не помог','unsafe_request':'Нужна помощь сотрудника по безопасности','out_of_scope':'Вопрос вне тематики','card_requires_staff':'Карточка требует участия сотрудника','bot_paused':'Автоответы отключены','rate_limited':'Сработал лимит сообщений','input_rejected':'Сообщение обработано защитой','message_rate':'Слишком частые сообщения','dialogue_backlog':'Много сообщений в ожидании','queue_capacity':'Очередь заполнена','message_size':'Слишком длинное сообщение','instruction_attempt':'Попытка изменить правила бота','user_ai_budget':'Лимит обработки пользователя','global_ai_budget':'Общий лимит обработки'})
 LABELS.update({'flight_info':'Информация о табло','flight_board':'Ответ по табло','flight_details_needed':'Уточнение рейса','flight_unavailable':'Табло недоступно или устарело','flight_not_found':'Рейс не найден в табло','flight_outside_board':'Дата вне периода табло','flight_refresh':'Обновление данных рейса'})
 
 
 def create_app(config, database=None):
-    if not config.secret_key or not config.admin_password:
+    if not config.secret_key:
         raise RuntimeError("Сначала выполните python -m pulkovo.cli init-config")
-    db = database or Database(config.database)
+    db = database or Database(config.database_url)
     inbox = OperatorInbox(db)
+    account = AdminAccount(db,config.admin_password)
     app = FastAPI(title="Пулково: админка бота", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.database = db
+
+    @app.get('/healthz', include_in_schema=False)
+    def healthz():
+        try:
+            db.one('SELECT 1 AS ready')
+        except Exception:
+            return Response(status_code=503)
+        return Response(status_code=200)
     app.add_middleware(SessionMiddleware, secret_key=config.secret_key,
-                       session_cookie='pulkovo_admin', max_age=8*3600, same_site='strict')
+                       session_cookie='pulkovo_admin', max_age=8*3600, same_site='strict', https_only=config.admin_https_only)
     app.add_middleware(RequestBodyLimitMiddleware, max_body_size=11*1024*1024)
     directory = Path(__file__).parent
     app.mount('/static', StaticFiles(directory=directory/'static'), name='static')
@@ -126,6 +145,9 @@ def create_app(config, database=None):
                 token = request.state.form.get('csrf', '')
                 if not isinstance(token, str) or not hmac.compare_digest(token.encode(), request.session['csrf'].encode()):
                     abort(400, 'Некорректный код формы. Обновите страницу.')
+            if request.session.get('authenticated') and request.session.get('auth_version')!=account.current()['version']:
+                request.session.clear()
+                request.session['csrf']=secrets.token_urlsafe(32)
             if request.scope['route'].name != 'login' and not request.session.get('authenticated'):
                 raise HTTPException(303, headers={'Location': url_for('login')})
             yield
@@ -152,9 +174,10 @@ def create_app(config, database=None):
             row = db.one("SELECT * FROM login_attempts WHERE address=?",(address,))
             if row and row["attempts"]>=8 and time.time()-row["since"]<300:
                 abort(429,"Слишком много попыток. Повторите через 5 минут.")
-            if hmac.compare_digest(request.state.form.get("password","").encode(),config.admin_password.encode()):
+            version=account.authenticate(request.state.form.get('username','admin'),request.state.form.get('password',''))
+            if version is not None:
                 request.session.clear()
-                request.session.update(authenticated=True,csrf=secrets.token_urlsafe(32))
+                request.session.update(authenticated=True,auth_version=version,csrf=secrets.token_urlsafe(32))
                 db.execute("DELETE FROM login_attempts WHERE address=?",(address,))
                 return redirect(url_for("dashboard"))
             count = row["attempts"]+1 if row and time.time()-row["since"]<300 else 1
@@ -162,6 +185,24 @@ def create_app(config, database=None):
             db.execute("INSERT INTO login_attempts VALUES (?,?,?) ON CONFLICT(address) DO UPDATE SET attempts=excluded.attempts,since=excluded.since",(address,count,since))
             flash(request, "Неверный пароль.","error")
         return render(request, "login.html",title="Вход")
+
+    @router.api_route('/account/password',methods=['GET','POST'])
+    def change_password(request: Request):
+        if request.method=='POST':
+            try:
+                with db.connect() as con:
+                    from .protection import take_token
+                    if not take_token(con,'admin_password_change',5,300,time.time()):
+                        raise ValueError('Слишком много попыток. Повторите через 5 минут.')
+                account.change_password(request.state.form.get('current_password',''),
+                    request.state.form.get('new_password',''),request.state.form.get('confirm_password',''),
+                    request.session['auth_version'])
+                request.session.clear()
+                flash(request,'Пароль изменен. Войдите с новым паролем.')
+                return redirect(url_for('login'))
+            except ValueError as exc:
+                flash(request,str(exc),'error')
+        return render(request,'password.html',title='Смена пароля')
 
     @router.post("/logout")
     def logout(request: Request):
@@ -182,6 +223,9 @@ def create_app(config, database=None):
         rows=db.cards()
         topics=sorted({topic_label(r["topic"]) for r in rows})
         rows=[r for r in rows if (not q or q.lower() in (r["title"]+r["answer"]+r["topic"]+topic_label(r["topic"])).lower()) and (not state or r["status"]==state) and (not topic or topic_label(r["topic"])==topic)]
+        resource_values={r['key']:r['value'] for r in db.all('SELECT key,value FROM resources')}
+        for row in rows:
+            row['display_answer']=display_answer(row['answer'],resource_values)
         return render(request, "cards.html",title="База знаний",cards=rows,q=q,state=state,topic=topic,topics=topics)
 
     @router.api_route("/cards/new",methods=["GET","POST"])
@@ -190,7 +234,7 @@ def create_app(config, database=None):
 
     @router.api_route("/cards/{card_id}",methods=["GET","POST"])
     def card_edit(request: Request, card_id: int):
-        card = db.one("SELECT * FROM cards WHERE id=?",(card_id,)) if card_id else dict(id=None,version=0,topic="",title="",answer="",question_variants="[]",conditions="",mode="any",action="answer",visibility="public",status="draft",reviewed=0,issues="[]",source="")
+        card = db.one("SELECT * FROM cards WHERE id=?",(card_id,)) if card_id else dict(id=None,version=0,topic="",title="",answer="",question_variants="[]",conditions="",action="answer",visibility="public",status="draft",reviewed=0,issues="[]",source="")
         if not card:
             abort(404)
         resources = db.all("SELECT * FROM resources WHERE visibility='public' ORDER BY label,value")
@@ -203,7 +247,7 @@ def create_app(config, database=None):
                 # Обычное сохранение ответа не меняет исходную тему для поиска.
                 data['topic'] = card['topic']
             intent = request.state.form.get('intent')
-            data.update(mode=request.state.form.get('mode',card['mode']),action=request.state.form.get('action',card['action']),visibility=card['visibility'],status='published' if intent=='publish' else 'draft',reviewed=int(intent=='publish'),question_variants=[v.strip() for v in request.state.form.get("variants","").splitlines() if v.strip()],issues=card["issues"],source=card["source"])
+            data.update(action=request.state.form.get('action',card['action']),visibility=card['visibility'],status='published' if intent=='publish' else 'draft',reviewed=int(intent=='publish'),question_variants=[v.strip() for v in request.state.form.get("variants","").splitlines() if v.strip()],issues=card["issues"],source=card["source"])
             editor_answer = display_answer(data['answer'], resource_values)
             try:
                 version = int(request.state.form.get('version','0'))
@@ -213,7 +257,7 @@ def create_app(config, database=None):
                     raise ValueError('Форма устарела. Скопируйте изменения и обновите страницу перед сохранением.') from None
                 if snapshot['card_id']!=card_id or snapshot['version']!=version:
                     raise ValueError('Форма устарела. Обновите страницу перед сохранением.')
-                if intent not in ('publish','draft') or data["mode"] not in ("any","normal","cover") or data["action"] not in ("answer","handoff"):
+                if intent not in ('publish','draft') or data["action"] not in ("answer","handoff"):
                     raise ValueError("Недопустимые настройки карточки")
                 if intent=='publish' and card['visibility']!='public':
                     raise ValueError('Служебная запись не предназначена для ответов пассажирам.')
@@ -255,17 +299,22 @@ def create_app(config, database=None):
                 try:
                     raw=file.file.read()
                     filename=Path(file.filename).name
-                    preview=inspect_workbook(raw,filename)
-                    existing={c['source_key'] for c in db.cards()}
-                    for card in preview:
-                        card['already_exists']=card['source_key'] in existing
-                    folder=config.database.parent/"imports"
-                    folder.mkdir(exist_ok=True)
+                    plan=preview_workbook(db,raw,filename)
+                    folder=config.data_dir/"imports"
+                    folder.mkdir(parents=True,exist_ok=True)
                     name=secrets.token_hex(16)+".xlsx"
                     (folder/name).write_bytes(raw)
                     (folder/name).chmod(0o600)
+                    plan_path=(folder/name).with_suffix('.json')
+                    plan_path.write_text(json.dumps(plan,ensure_ascii=False),encoding='utf-8')
+                    plan_path.chmod(0o600)
+                    previous=request.session.get('import_file')
+                    if previous:
+                        old=folder/previous[0]
+                        old.unlink(missing_ok=True)
+                        old.with_suffix('.json').unlink(missing_ok=True)
                     request.session["import_file"]=[name,filename]
-                    return render(request, "import.html",title="Проверка импорта",preview=preview)
+                    return render(request, "import.html",title="Проверка импорта",preview=plan['rows'],import_token=name)
                 except ValueError as exc:
                     flash(request, str(exc), 'error')
                 except Exception:
@@ -278,15 +327,36 @@ def create_app(config, database=None):
 
     @router.post("/import/commit")
     def import_commit(request: Request):
-        stored=request.session.pop("import_file",None)
+        stored=request.session.get("import_file")
         if not stored:
             abort(400)
-        path=config.database.parent/"imports"/stored[0]
+        if request.state.form.get('import_token') != stored[0]:
+            flash(request,'Этот предпросмотр заменен другой загрузкой. Загрузите нужный файл заново.','error')
+            return redirect(url_for('import_page'))
+        path=config.data_dir/"imports"/stored[0]
         try:
-            report=import_workbook(db,path.read_bytes(),stored[1])
-            flash(request, f"Добавлено: {report['added']}. Уже существующих: {report['skipped_existing']}. Все новые карточки — черновики.")
-        finally:
+            plan=json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))
+        except (FileNotFoundError,json.JSONDecodeError):
+            request.session.pop('import_file',None)
             path.unlink(missing_ok=True)
+            path.with_suffix('.json').unlink(missing_ok=True)
+            flash(request,'Файл предпросмотра недоступен. Загрузите его заново.','error')
+            return redirect(url_for('import_page'))
+        try:
+            choices={key.removeprefix('choice_'):value for key,value in request.state.form.items() if key.startswith('choice_')}
+            report=import_workbook(db,path.read_bytes(),stored[1],plan=plan,choices=choices)
+        except ValueError as exc:
+            flash(request,str(exc),'error')
+            return render(request,'import.html',title='Проверка импорта',preview=plan['rows'],import_token=stored[0])
+        except FileNotFoundError:
+            request.session.pop('import_file',None)
+            path.with_suffix('.json').unlink(missing_ok=True)
+            flash(request,'Файл предпросмотра недоступен. Загрузите его заново.','error')
+            return redirect(url_for('import_page'))
+        request.session.pop('import_file',None)
+        path.unlink(missing_ok=True)
+        path.with_suffix('.json').unlink(missing_ok=True)
+        flash(request, f"Добавлено: {report['added']}. Обновлено: {report['updated']}. Без изменений: {report['skipped_existing']}. Пропущено вручную: {report['skipped_by_user']}. Все новые карточки и измененные ответы или формулировки — черновики. При изменении только темы публикация сохраняется.")
         return redirect(url_for("cards"))
 
     @router.api_route("/resources",methods=["GET","POST"])
@@ -303,7 +373,7 @@ def create_app(config, database=None):
                 flash(request, "Укажите ссылку или контакт (до 2000 символов) и название до 250 символов.","error")
             else:
                 with db.connect() as con:
-                    con.execute('BEGIN IMMEDIATE')
+                    con.lock_writes()
                     old=con.execute('SELECT label FROM resources WHERE key=?',(key,)).fetchone()
                     name=name or (old['label'] if old else '') or value
                     saved=con.execute("INSERT INTO resources(key,value,visibility,label) VALUES (?,?,'public',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,label=excluded.label WHERE resources.visibility='public' RETURNING key",(key,value,name)).fetchone()
@@ -453,8 +523,8 @@ def create_app(config, database=None):
         for row in db.all("SELECT topic,count(*) n FROM requests WHERE created_at>=? AND created_at<? AND outcome IN ('answer','clarify','handoff') GROUP BY topic",bounds):
             counts[topic_label(row['topic']) or 'Тема не указана']+=row['n']
         topics=[dict(topic=topic,n=n) for topic,n in sorted(counts.items(),key=lambda pair:(-pair[1],pair[0]))]
-        closures=db.one("SELECT sum(closure_reason='inactivity') inactivity,sum(closure_reason='manual') manual FROM tickets WHERE status='closed' AND closed_at>=? AND closed_at<?",bounds)
-        return render(request, "statistics.html",title="Статистика",totals=totals,outcomes=outcomes,topics=topics,period=period,periods=PERIODS,today=today,from_date=period['from_date'],to_date=period['to_date'],closures=closures,automation=automation['summary'],daily=automation['days'],feedback=feedback_report(db,*bounds),session_closures=db.one("SELECT sum(closure_reason='rating') rating,sum(closure_reason='inactivity') inactivity,sum(closure_reason='manual') manual FROM dialogue_sessions WHERE closed_at>=? AND closed_at<?",bounds))
+        closures=db.one("SELECT sum(CASE WHEN closure_reason='inactivity' THEN 1 ELSE 0 END) inactivity,sum(CASE WHEN closure_reason='manual' THEN 1 ELSE 0 END) manual,sum(CASE WHEN closure_reason='staff_timeout' THEN 1 ELSE 0 END) staff_timeout FROM tickets WHERE status='closed' AND closed_at>=? AND closed_at<?",bounds)
+        return render(request, "statistics.html",title="Статистика",totals=totals,outcomes=outcomes,topics=topics,period=period,periods=PERIODS,today=today,from_date=period['from_date'],to_date=period['to_date'],closures=closures,automation=automation['summary'],daily=automation['days'],feedback=feedback_report(db,*bounds),session_closures=db.one("SELECT sum(CASE WHEN closure_reason='rating' THEN 1 ELSE 0 END) rating,sum(CASE WHEN closure_reason='inactivity' THEN 1 ELSE 0 END) inactivity,sum(CASE WHEN closure_reason='manual' THEN 1 ELSE 0 END) manual,sum(CASE WHEN closure_reason='staff_timeout' THEN 1 ELSE 0 END) staff_timeout FROM dialogue_sessions WHERE closed_at>=? AND closed_at<?",bounds))
 
     @router.get('/feedback.csv')
     def export_feedback(request: Request):
@@ -514,7 +584,7 @@ def create_app(config, database=None):
             old=db.settings()
             values={key:request.state.form.get(key,old[key]).strip() for key in ("max_clarifications","consent_url","consent_text","session_intro","handoff_text","retention_days","waiting_user_timeout_hours")}
             values.update({key:old[key] for key in ('search_strategy','search_limit','consent_version')})
-            values.update(cover_mode=str(request.state.form.get("cover_mode")=="on").lower(),consent_ready=str(request.state.form.get("consent_ready")=="on").lower(),feedback_enabled=str(request.state.form.get('feedback_enabled')=='on').lower())
+            values.update(consent_ready=str(request.state.form.get("consent_ready")=="on").lower(),feedback_enabled=str(request.state.form.get('feedback_enabled')=='on').lower())
             try:
                 if not 0<=int(values["max_clarifications"])<=5 or not 1<=int(values["retention_days"])<=365:
                     raise ValueError("Проверьте число уточнений и срок хранения.")
@@ -565,8 +635,22 @@ def create_app(config, database=None):
             try:
                 selected=searcher(db.setting('search_strategy'),db).select(text,candidates,int(db.setting("search_limit")))
                 if request.state.form.get("action")=="ai":
-                    if request.state.form.get("synthetic")!="on":
-                        raise ValueError("Для теста используйте вымышленные данные и подтвердите это.")
+                    urgent=emergency(text)
+                    if urgent or wants_staff(text) or text.strip().casefold() in ('/оператор','оператор','сотрудник'):
+                        decision=dict(action='handoff',reply=emergency_reply(urgent) if urgent else db.setting('handoff_text'),reason=urgent or 'user_requested_operator')
+                        return render(request,'preview.html',title='Проверка ответа',text=text,decision=decision,answer_card=None)
+                    moderation=analyze(text)
+                    if moderation.local_intent:
+                        local_reply={'profanity':COURTESY_TEXT,'greeting':COURTESY_TEXT+"""
+
+Чем могу помочь?""",
+                                     'thanks':COURTESY_TEXT+"""
+
+"""+THANKS_TEXT,'farewell':COURTESY_TEXT+"""
+
+"""+FAREWELL_TEXT}[moderation.local_intent]
+                        decision=dict(action='courtesy',reply=local_reply,reason='Локальная обработка без вызова ИИ и перевода сотруднику. Напоминание добавляется к каждому сообщению с распознанной руганью.')
+                        return render(request,'preview.html',title='Проверка ответа',text=text,decision=decision,answer_card=None)
                     if is_farewell(text):
                         decision=dict(action='farewell',reply=FAREWELL_TEXT,reason='Готовое прощание без вызова ИИ.')
                         return render(request, "preview.html",title="Проверка ответа",text=text,decision=decision,selected=selected,answer_card=answer_card)
@@ -597,9 +681,19 @@ def create_app(config, database=None):
                             card['rendered_answer']=db.render_answer(card)
                         selected=candidates
                         decision=ai.route(text,selected)
-                    answer_card=next((c for c in selected if c['id']==decision.get('card_id')),None)
-                    if handoff_reason(decision,answer_card):
+                    if decision['action']=='courtesy':
+                        decision['reply']=COURTESY_TEXT
+                    elif moderation.notify:
+                        decision['courtesy_notice']=COURTESY_TEXT
+                    chosen=selected_cards(decision,selected)
+                    answer_card=chosen[0] if chosen else None
+                    if decision['action']=='off_topic' or decision.get('handoff_reason')=='out_of_scope':
+                        decision.update(action='clarify',question='Какой вопрос об аэропорте Вас интересует?')
+                    elif handoff_reason(decision,next((c for c in chosen if c['action']=='handoff'),answer_card)):
                         decision['action']='handoff'
+                    elif decision['action']=='answer' and answer_card:
+                        decision['reply']=combined_reply(chosen,selections(decision))
+                        decision['answer_cards']=chosen
             except (AIError,ValueError,RuntimeError) as exc:
                 flash(request, str(exc),"error")
         return render(request, "preview.html",title="Проверка ответа",text=text,decision=decision,answer_card=answer_card)

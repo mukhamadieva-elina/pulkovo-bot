@@ -12,7 +12,7 @@ class SessionTests(FeedbackFixture):
 
     def test_rating_closes_and_new_question_starts_fresh_context(self):
         original=self.message()
-        self.now+=3600
+        self.message('Спасибо')
         self.service.deliver(self.transport,self.engine)
         self.assertEqual(self.service.vote(11,self.payload()),'accepted')
         self.assertEqual(self.latest()['closure_reason'],'rating')
@@ -33,7 +33,7 @@ class SessionTests(FeedbackFixture):
     def test_idle_boundary_at_24_hours_survey_does_not_extend_it(self):
         row=self.message()
         started=self.now
-        self.now+=3600
+        self.message('Спасибо')
         self.service.deliver(self.transport,self.engine)
         self.now=started+IDLE_SECONDS-1
         self.assertEqual(expire_sessions(self.db),0)
@@ -49,7 +49,7 @@ class SessionTests(FeedbackFixture):
         old=self.message()
         deadline=self.now+IDLE_SECONDS
         self.now=deadline+10
-        self.db=Database(self.db.path)
+        self.db=Database(self.db.dsn)
         self.engine=Engine(self.db,self.ai,self.cfg)
         new=self.message()
         self.assertNotEqual(old['session_id'],new['session_id'])

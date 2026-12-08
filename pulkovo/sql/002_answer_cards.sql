@@ -1,0 +1,1 @@
+ALTER TABLE requests ADD COLUMN answer_cards TEXT NOT NULL DEFAULT '[]';

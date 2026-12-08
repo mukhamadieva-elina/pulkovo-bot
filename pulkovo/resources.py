@@ -89,7 +89,7 @@ def bind_answer(con, text, snapshot):
                 if existing and (existing['visibility']!='public' or existing['value']!=url):
                     # Не переиспользуем скрытую или изменённую старую запись по её хешу.
                     key = 'link_' + hashlib.sha256(('public:'+url).encode()).hexdigest()
-                con.execute("INSERT OR IGNORE INTO resources(key,value,visibility,label) VALUES (?,?,'public',?)",(key,url,default_resource_label(url)))
+                con.execute("INSERT INTO resources(key,value,visibility,label) VALUES (?,?,'public',?) ON CONFLICT DO NOTHING",(key,url,default_resource_label(url)))
                 known[url] = key
             result.append('{'+key+'}'+part[len(url):])
         else:

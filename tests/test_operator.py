@@ -1,5 +1,5 @@
+from db_support import database_url
 import html
-import json
 import re
 import tempfile
 import time
@@ -24,8 +24,8 @@ class OperatorTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.db=Database(Path(self.temp.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,group_id=123,admin_password='test',secret_key='test-secret')
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(self.temp.name),group_id=123,admin_password='test',secret_key='test-secret')
         self.db.set_settings({'consent_version':'v1','consent_ready':'true'})
         self.db.conversation(11,11);self.db.record_consent(11,11,'accepted','accepted')
         self.engine=Engine(self.db,None,self.cfg)
@@ -246,4 +246,3 @@ class OperatorTests(unittest.TestCase):
         self.assertIn('Документ',page)
         self.assertIn('https://vk.com/gim123?sel=11',page)
         self.assertNotIn('Текст не сохранён',page)
-

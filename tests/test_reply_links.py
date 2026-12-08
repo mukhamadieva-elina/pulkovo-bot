@@ -64,7 +64,7 @@ class ReplyLinkEngineTests(FeedbackFixture):
         self.db.set_settings({'session_intro':'Приветствие со ссылкой https://airport.example/unrelated'})
         row=self.message()
         self.assertIn('Посмотрите схему: https://airport.example/map',row['reply'])
-        self.assertEqual(actions(row),[{'type':'open_link','label':'Схема аэропорта','link':'https://airport.example/map'}])
+        self.assertEqual([a for a in actions(row) if a['type']=='open_link'],[{'type':'open_link','label':'Схема аэропорта','link':'https://airport.example/map'}])
         self.assertTrue(json.loads(row['keyboard'])['inline'])
         self.assertEqual(self.transport.send.call_args.args[2],row['keyboard'])
         self.ai.route.assert_called_once()
@@ -81,10 +81,14 @@ class ReplyLinkEngineTests(FeedbackFixture):
         self.transport.send.reset_mock()
         self.engine.deliver(self.transport)
         self.transport.send.assert_not_called()
-        self.assertEqual(self.db.one('SELECT status FROM requests WHERE id=?',(second['id'],))['status'],'cancelled')
+        notice=self.db.one('SELECT status,outcome FROM requests WHERE id=?',(second['id'],))
+        self.assertEqual((notice['status'],notice['outcome']),('ready','handoff'))
+        self.engine.deliver(self.transport)
+        self.assertIn(self.db.setting('handoff_text'),self.transport.send.call_args.args[1])
+        self.assertNotIn('https://airport.example/new',self.transport.send.call_args.args[1])
 
     def test_model_clarification_and_plain_answers_do_not_get_extra_actions(self):
-        self.assertEqual(actions(self.message()),[])
+        self.assertEqual([a['label'] for a in actions(self.message())],['Оценить помощь'])
         self.ai.route.return_value={'action':'clarify','card_id':None,'kind':'question','tone':'neutral',
             'question':'Уточните вопрос https://untrusted.example/'}
         ident=self.receive('Неясный вопрос')
@@ -97,7 +101,7 @@ class ReplyLinkEngineTests(FeedbackFixture):
         self.now=NOW
         self.engine.flight_board=fake_board(lambda:self.now)
         row=self.message('SU6401 сегодня')
-        self.assertEqual(actions(row),[{'type':'open_link','label':'Табло вылетов','link':'https://pulkovoairport.ru/passengers/departure/'}])
+        self.assertEqual([a for a in actions(row) if a['type']=='open_link'],[{'type':'open_link','label':'Табло вылетов','link':'https://pulkovoairport.ru/passengers/departure/'}])
         self.engine.flight_board=Mock()
         self.engine.flight_board.get.side_effect=BoardUnavailable()
         row=self.message('SU2831 сегодня')

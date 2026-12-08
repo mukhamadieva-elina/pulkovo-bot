@@ -5,7 +5,6 @@ from unittest.mock import patch
 from test_feedback import FeedbackFixture
 from pulkovo.config import Config
 from pulkovo.dialogue_rules import FAREWELL_TEXT, is_farewell, is_greeting
-from pulkovo.feedback import DELAY
 from pulkovo.operator import OperatorInbox
 from pulkovo.statistics import automation_summary
 from web_client import authenticated_client
@@ -34,7 +33,7 @@ class FarewellRulesTests(unittest.TestCase):
 
 class FarewellFlowTests(FeedbackFixture):
     def test_reported_messages_reply_locally_without_ai_or_handoff(self):
-        self.engine.config = Config(self.db.path, external_user_data=False)
+        self.engine.config = Config(self.db.dsn,data_directory=self.cfg.data_dir, external_user_data=False)
         for text in ('Пока', '👋 до свидания', 'Спасибо, до свидания'):
             row = self.message(text)
             self.assertEqual((row['outcome'], row['reply'], row['prompt_tokens']), ('farewell', FAREWELL_TEXT, 0))
@@ -109,17 +108,14 @@ class FarewellFlowTests(FeedbackFixture):
         self.assertEqual(self.message('Пока')['reply'], FAREWELL_TEXT)
         self.assertEqual(self.ai.mock_calls, [])
 
-    def test_pending_survey_keeps_hour_delay_after_farewell(self):
+    def test_pending_survey_sends_immediately_after_farewell(self):
         self.message()
         original = self.survey()
         self.now += 1200
         self.message('Пока')
         self.assertEqual(self.survey()['id'], original['id'])
         self.assertEqual(self.survey()['status'], 'pending')
-        self.assertEqual(self.survey()['due_at'], self.now+DELAY)
-        self.now += DELAY-1
-        self.assertFalse(self.service.deliver(self.transport, self.engine))
-        self.now += 1
+        self.assertEqual(self.survey()['due_at'], self.now)
         self.assertTrue(self.service.deliver(self.transport, self.engine))
 
     def test_rating_after_farewell_can_close_same_consultation(self):

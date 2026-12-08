@@ -39,6 +39,8 @@ def is_thanks(text):
     if re.fullmatch(r'[🙏\ufe0f\s]+',value):
         return True
     value=re.sub(r'[.,!…:;\-\s🙏👍❤💙😊🙂☺\ufe0f🤝🙌👌🧡💚💛👏]+',' ',value).strip()
+    if re.fullmatch(r'(?:теперь )?(?:все )?(?:понятно|ясно)|вопросов больше нет|разобрался|разобралась',value):
+        return True
     return bool(re.fullmatch(
         r'(?:(?:ок|окей|хорошо|понятно|ясно) )?'
         r'(?:(?:(?:большое|огромное) )?спасибо(?: (?:большое|огромное|вам|тебе)){0,2}|благодарю(?: (?:вас|тебя))?|thanks|thank you)'

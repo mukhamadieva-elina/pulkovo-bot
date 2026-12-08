@@ -1,0 +1,116 @@
+name: pulkovo-bot
+
+x-app: &app
+  image: pulkovo-bot:${APP_IMAGE_TAG:-local}
+  build: .
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=128m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  volumes:
+    - app_data:/app/data
+    - ./deploy/certs:/app/certs:ro
+  environment: &app-env
+    DATABASE_URL: postgresql://pulkovo@postgres:5432/pulkovo
+    PGPASSWORD_FILE: /run/secrets/database_password
+    APP_DATA_DIR: /app/data
+    ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+    ADMIN_SECRET_KEY_FILE: /run/secrets/admin_secret_key
+    ADMIN_HTTPS_ONLY: ${ADMIN_HTTPS_ONLY:-true}
+    VK_GROUP_ID: ${VK_GROUP_ID:-0}
+    VK_TOKEN_FILE: /run/secrets/vk_token
+    GIGACHAT_AUTH_TOKEN_FILE: /run/secrets/gigachat_auth_token
+    GIGACHAT_SCOPE: ${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}
+    GIGACHAT_MODEL: ${GIGACHAT_MODEL:-GigaChat-2-Pro}
+    GIGACHAT_CA_BUNDLE_FILE: ${GIGACHAT_CA_BUNDLE_FILE:-}
+    ALLOW_EXTERNAL_USER_DATA: ${ALLOW_EXTERNAL_USER_DATA:-false}
+    TZ: Europe/Moscow
+  secrets:
+    - database_password
+    - admin_password
+    - admin_secret_key
+    - vk_token
+    - gigachat_auth_token
+  networks: [database, egress]
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: '3'
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pulkovo
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password, database_password]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deploy/postgres/init-app.sh:/docker-entrypoint-initdb.d/10-app.sh:ro
+    networks: [database]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U postgres -d pulkovo']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+
+  migrate:
+    <<: *app
+    restart: 'no'
+    command: [python, -m, pulkovo.cli, migrate]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  admin:
+    <<: *app
+    ports:
+      - '${ADMIN_BIND:-127.0.0.1}:${ADMIN_PORT:-8080}:8080'
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -m, pulkovo.healthcheck, admin]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+  bot:
+    <<: *app
+    profiles: [bot]
+    command: [python, bot.py]
+    stop_grace_period: 90s
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+volumes:
+  postgres_data:
+  app_data:
+
+networks:
+  database:
+    internal: true
+  egress:
+
+secrets:
+  postgres_password:
+    file: ./deploy/secrets/postgres_password
+  database_password:
+    file: ./deploy/secrets/database_password
+  admin_password:
+    file: ./deploy/secrets/admin_password
+  admin_secret_key:
+    file: ./deploy/secrets/admin_secret_key
+  vk_token:
+    file: ./deploy/secrets/vk_token
+  gigachat_auth_token:
+    file: ./deploy/secrets/gigachat_auth_token

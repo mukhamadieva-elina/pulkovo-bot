@@ -5,13 +5,18 @@ import re
 import time
 import unicodedata
 import zipfile
+import uuid
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
-from .resources import default_resource_label
+from .resources import bind_answer, display_answer
 
 
-SIMPLE_COLUMNS = ('Тема', 'Вопрос', 'Ответ', 'Код', 'Другие формулировки', 'Условия')
+SIMPLE_COLUMNS = ('Тема', 'Вопрос', 'Ответ', 'Другие формулировки')
+
+
+def question_identity(card):
+    return ' '.join(unicodedata.normalize('NFC', card['title']).casefold().split())
 
 
 def template_workbook():
@@ -24,9 +29,9 @@ def template_workbook():
         cell.fill = PatternFill('solid', fgColor='142437')
         cell.alignment = Alignment(wrap_text=True, vertical='center')
     sheet.row_dimensions[1].height = 30
-    for col, width in zip('ABCDEF', (27, 48, 85, 24, 50, 45)):
+    for col, width in zip('ABCD', (27, 48, 85, 50)):
         sheet.column_dimensions[col].width = width
-    for row in sheet.iter_rows(min_row=2,max_row=20,max_col=6):
+    for row in sheet.iter_rows(min_row=2,max_row=20,max_col=len(SIMPLE_COLUMNS)):
         for cell in row:
             cell.number_format = '@'
             cell.alignment = Alignment(wrap_text=True, vertical='top')
@@ -62,10 +67,9 @@ def inspect_simple_sheet(sheet, filename):
         topic, title, answer = (data.get(n.casefold(), '') for n in SIMPLE_COLUMNS[:3])
         if not topic or not title:
             raise ValueError(f'Строка {number}: заполните тему и вопрос.')
-        code = data.get('код', '')
-        key = 'simple:code:' + unicodedata.normalize('NFC',code) if code else 'simple:question:' + hashlib.sha256(unicodedata.normalize('NFC',topic.casefold()+'\n'+title.casefold()).encode()).hexdigest()
+        key = 'simple:question:' + hashlib.sha256(question_identity({'topic':topic,'title':title}).encode()).hexdigest()
         if key in seen:
-            raise ValueError(f'Строка {number}: повторяется код либо сочетание темы и вопроса.')
+            raise ValueError(f'Строка {number}: повторяется вопрос. Оставьте для него одну строку с нужной темой и ответом.')
         seen.add(key)
         issues = []
         if not answer:
@@ -74,7 +78,7 @@ def inspect_simple_sheet(sheet, filename):
             issues.append('Слишком краткий ответ: проверьте область применения.')
         if re.search(r'\[имя\]|\(ссылка\)|\b[ХхXx]{2}\b|https?:\s+//|замените этот', answer, re.I):
             issues.append('В ответе остались незаполненные подстановки.')
-        cards.append(dict(topic=topic,title=title,answer=answer,question_variants=[v.strip() for v in data.get('другие формулировки','').splitlines() if v.strip()],conditions=data.get('условия',''),mode='any',action='answer',visibility='public',status='draft',reviewed=0,issues=issues,source=f'{filename} · База знаний · строка {number}',source_key=key))
+        cards.append(dict(topic=topic,title=title,answer=answer,question_variants=[v.strip() for v in data.get('другие формулировки','').splitlines() if v.strip()],conditions='',action='answer',visibility='public',status='draft',reviewed=0,issues=issues,source=f'{filename} · База знаний · строка {number}',source_key=key))
     if not cards:
         raise ValueError('В файле нет вопросов. Заполните строки под заголовком шаблона.')
     return cards
@@ -101,7 +105,7 @@ def inspect_workbook(raw, filename):
     for sheet in book:
         if sheet.max_row > 5000 or sheet.max_column > 30:
             raise ValueError("Превышен допустимый размер листа.")
-        if sheet.title not in ("Обновл. таблица", "КОВЕР ответы", "Полезные контакты"):
+        if sheet.title not in ("Обновл. таблица", "Полезные контакты"):
             continue
         parent = "Общее"
         sub = ""
@@ -134,10 +138,6 @@ def inspect_workbook(raw, filename):
                     continue
                 title, answer, topic = b, c, parent + (" / " + sub if sub else "")
                 action = "answer"
-            elif sheet.title == "КОВЕР ответы":
-                if not a:
-                    continue
-                title, answer, topic, action = a, b, "Рейсы / Ограничения", "answer"
             else:
                 if number == 1 or not a:
                     continue
@@ -153,50 +153,137 @@ def inspect_workbook(raw, filename):
                 issues.append("В ответе есть дата прошлых лет: проверить актуальность.")
             if "Потерялись вещи" in title and "правил вашей авиакомпании" in answer:
                 issues.append("Возможное несоответствие ответа вопросу.")
-            if sheet.title == "КОВЕР ответы":
-                issues.append("Ситуационный ответ: проверить факты и условия активации режима.")
             if sheet.title == "Полезные контакты":
                 issues.append("Внутренний справочник. Публичность не согласована.")
-            record = dict(topic=topic, title=title, answer=answer, question_variants=[], conditions="", mode="cover" if sheet.title == "КОВЕР ответы" else "any", action=action, visibility="internal" if sheet.title == "Полезные контакты" else "public", status="draft", reviewed=0, issues=issues, source=f"{filename} · {sheet.title} · строка {number}", source_key=f"{filename}:{sheet.title}:{number}")
+            record = dict(topic=topic, title=title, answer=answer, question_variants=[], conditions="", action=action, visibility="internal" if sheet.title == "Полезные контакты" else "public", status="draft", reviewed=0, issues=issues, source=f"{filename} · {sheet.title} · строка {number}", source_key=f"{filename}:{sheet.title}:{number}")
             cards.append(record)
             by_row[number] = record
     book.close()
     return cards
 
 
-def import_workbook(db, raw, filename):
-    digest = hashlib.sha256(raw).hexdigest()
-    existing = db.one("SELECT report FROM import_batches WHERE digest=?", (digest,))
-    if existing:
-        report=json.loads(existing["report"])
-        return report | {"added":0,"skipped_existing":report['added']+report['skipped_existing'],"needs_review":0,"already_imported": True}
+def _build_plan(con, cards, digest):
+    by_question = {}
+    for row in con.execute("SELECT * FROM cards ORDER BY id"):
+        card = dict(row)
+        by_question.setdefault((card['visibility'], question_identity(card)), []).append(card)
+    resources = {r['key']: r['value'] for r in con.execute("SELECT key,value FROM resources WHERE visibility='public'")}
+    rows, seen = [], set()
+    for card in cards:
+        identity = (card['visibility'], question_identity(card))
+        if identity in seen:
+            raise ValueError(f"В файле повторяется вопрос «{card['title']}». Оставьте одну строку с нужной темой и ответом.")
+        seen.add(identity)
+        candidates = []
+        for old in by_question.get(identity, []):
+            answer = display_answer(old['answer'], resources) if old['visibility'] == 'public' else old['answer']
+            incoming = display_answer(card['answer'], resources) if card['visibility'] == 'public' else card['answer']
+            variants = json.loads(old['question_variants'])
+            changes = []
+            if old['topic'] != card['topic']:
+                changes.append('topic')
+            if answer.replace('\r\n', '\n').strip() != incoming.replace('\r\n', '\n').strip():
+                changes.append('answer')
+            # Empty optional cells do not erase formulations maintained in the admin panel.
+            if card['question_variants'] and variants != card['question_variants']:
+                changes.append('variants')
+            action = ('answer' if 'answer' in changes else 'variants' if 'variants' in changes
+                      else 'topic' if changes else 'unchanged')
+            candidates.append(dict(id=old['id'], version=old['version'], topic=old['topic'],
+                                   answer=answer, variants=variants, status=old['status'],
+                                   action=action, changes=changes))
+        rows.append(dict(card=card, candidates=candidates,
+                         action='ambiguous' if len(candidates)>1 else candidates[0]['action'] if candidates else 'new'))
+    return dict(digest=digest, rows=rows)
+
+
+def preview_workbook(db, raw, filename):
     cards = inspect_workbook(raw, filename)
-    report = {"added": 0, "skipped_existing": 0, "needs_review": 0, "already_imported": False}
     with db.connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        if con.execute("SELECT 1 FROM import_batches WHERE digest=?", (digest,)).fetchone():
-            return report | {"already_imported": True}
-        for card in cards:
-            if con.execute("SELECT 1 FROM cards WHERE source_key=?", (card["source_key"],)).fetchone():
-                report["skipped_existing"] += 1
+        con.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        return _build_plan(con, cards, hashlib.sha256(raw).hexdigest())
+
+
+def import_workbook(db, raw, filename, *, plan=None, choices=None):
+    digest = hashlib.sha256(raw).hexdigest()
+    cards = inspect_workbook(raw, filename)
+    choices = choices or {}
+    report = dict(added=0, updated=0, topics_updated=0, answers_updated=0,
+                  variants_updated=0, skipped_existing=0, skipped_by_user=0,
+                  needs_review=0, already_imported=False)
+    with db.connect() as con:
+        con.lock_writes()
+        current_plan = _build_plan(con, cards, digest)
+        if plan is not None and current_plan != plan:
+            raise ValueError('База знаний или ссылки изменились после предпросмотра. Загрузите файл заново и проверьте изменения. Ничего не импортировано.')
+        report['already_imported'] = bool(con.execute('SELECT 1 FROM import_batches WHERE digest=?', (digest,)).fetchone())
+        selected = []
+        for number, row in enumerate(current_plan['rows']):
+            candidates = row['candidates']
+            if len(candidates)>1:
+                choice = choices.get(str(number), '')
+                if choice == 'skip':
+                    selected.append((row, None, True))
+                    continue
+                target = next((c for c in candidates if str(c['id']) == str(choice)), None)
+                if target is None:
+                    raise ValueError(f"Для вопроса «{row['card']['title']}» выберите карточку или пропуск строки.")
+            else:
+                target = candidates[0] if candidates else None
+            selected.append((row, target, False))
+        for row, target, skip in selected:
+            if skip:
+                report['skipped_by_user'] += 1
                 continue
-            def resource(match):
-                if card["visibility"] != "public":
-                    # Внутренние записи сохраняют исходный текст, а не переменные для бота.
-                    return match[0]
-                url = match[0].rstrip(".,;")
-                key = "link_" + hashlib.sha256(url.encode()).hexdigest()[:12]
-                con.execute("INSERT OR IGNORE INTO resources(key,value,visibility,label) VALUES (?,?,'public',?)", (key, url, default_resource_label(url)))
-                return "{" + key + "}" + match[0][len(url):]
-            card["answer"] = re.sub(r"https?://[^\s<>\)]+", resource, card["answer"])
-            card["question_variants"] = json.dumps(card["question_variants"], ensure_ascii=False)
-            card["issues"] = json.dumps(card["issues"], ensure_ascii=False)
-            card["updated_at"] = time.time()
-            columns = list(card)
-            cur = con.execute("INSERT INTO cards(" + ",".join(columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")", [card[k] for k in columns])
-            snapshot = dict(con.execute("SELECT * FROM cards WHERE id=?", (cur.lastrowid,)).fetchone())
-            con.execute("INSERT INTO card_versions(card_id,version,snapshot,created_at) VALUES (?,1,?,?)", (cur.lastrowid, json.dumps(snapshot, ensure_ascii=False), time.time()))
-            report["added"] += 1
-            report["needs_review"] += bool(json.loads(card["issues"]))
-        con.execute("INSERT INTO import_batches(digest,filename,created_at,report) VALUES (?,?,?,?)", (digest, filename, time.time(), json.dumps(report)))
+            if target and target['action'] == 'unchanged':
+                report['skipped_existing'] += 1
+                continue
+            incoming = row['card']
+            now = time.time()
+            if target:
+                card = dict(con.execute('SELECT * FROM cards WHERE id=?', (target['id'],)).fetchone())
+                card['topic'] = incoming['topic']
+                card['source'] = incoming['source']
+                if 'variants' in target['changes']:
+                    card['question_variants'] = json.dumps(incoming['question_variants'], ensure_ascii=False)
+                    report['variants_updated'] += 1
+                if 'answer' in target['changes']:
+                    card['answer'] = (bind_answer(con, incoming['answer'], {})
+                                      if card['visibility'] == 'public' else incoming['answer'])
+                    card['issues'] = json.dumps(incoming['issues'], ensure_ascii=False)
+                    report['answers_updated'] += 1
+                if 'answer' in target['changes'] or 'variants' in target['changes']:
+                    card.update(status='draft', reviewed=0)
+                    report['needs_review'] += 1
+                if 'topic' in target['changes']:
+                    report['topics_updated'] += 1
+                card['version'] += 1
+                card['updated_at'] = now
+                fields = ('topic','source','question_variants','answer','issues','status','reviewed','version','updated_at')
+                con.execute('UPDATE cards SET '+','.join(f'{f}=?' for f in fields)+' WHERE id=?',
+                            [card[f] for f in fields]+[card['id']])
+                card_id = card['id']
+                report['updated'] += 1
+            else:
+                card = dict(incoming)
+                # File names, row positions and former questions are not stable identities.
+                card['source_key'] = 'import:' + uuid.uuid4().hex
+                if card['visibility'] == 'public':
+                    card['answer'] = bind_answer(con, card['answer'], {})
+                for field in ('question_variants', 'issues'):
+                    card[field] = json.dumps(card[field], ensure_ascii=False)
+                card['updated_at'] = now
+                columns = list(card)
+                cur = con.execute('INSERT INTO cards('+','.join(columns)+') VALUES ('+','.join('?' for _ in columns)+')',
+                                  [card[k] for k in columns])
+                card_id = cur.lastrowid
+                report['added'] += 1
+                report['needs_review'] += 1
+            snapshot = dict(con.execute('SELECT * FROM cards WHERE id=?', (card_id,)).fetchone())
+            con.execute('INSERT INTO card_versions(card_id,version,snapshot,created_at) VALUES (?,?,?,?)',
+                        (card_id, snapshot['version'], json.dumps(snapshot, ensure_ascii=False), now))
+            con.execute("INSERT INTO audit(action,target,created_at) VALUES ('import_card',?,?)", (str(card_id), now))
+        con.execute('INSERT INTO import_batches(digest,filename,created_at,report) VALUES (?,?,?,?) '
+                    'ON CONFLICT(digest) DO UPDATE SET filename=excluded.filename,created_at=excluded.created_at,report=excluded.report',
+                    (digest, filename, time.time(), json.dumps(report)))
     return report

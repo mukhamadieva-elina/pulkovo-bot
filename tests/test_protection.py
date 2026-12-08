@@ -1,3 +1,5 @@
+from moderation_support import synthetic_spans
+from db_support import database_url
 import json
 import tempfile
 import time
@@ -13,15 +15,19 @@ from pulkovo.db import Database
 from pulkovo.engine import Engine
 from pulkovo.operator import OperatorInbox
 from pulkovo.protection import Protection, instruction_attack
+from pulkovo.moderation import COURTESY_TEXT, profanity
 from pulkovo.web import create_app
 from web_client import authenticated_client
 
 
 class ProtectionTests(unittest.TestCase):
     def setUp(self):
+        moderation_patch = patch('pulkovo.moderation.offensive_spans', side_effect=synthetic_spans)
+        moderation_patch.start()
+        self.addCleanup(moderation_patch.stop)
         folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup)
-        self.db=Database(Path(folder.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,group_id=123,external_user_data=True,admin_password='test',secret_key='test')
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(folder.name),group_id=123,external_user_data=True,admin_password='test',secret_key='test')
         self.db.set_settings({'consent_ready':'true','consent_version':'v1'})
         self.db.conversation(11);self.db.record_consent(11,11,'accepted','consent')
         self.card=self.db.save_card(dict(topic='Места',title='Где сесть',answer='Места для ожидания на втором этаже.',status='published',reviewed=1))
@@ -77,7 +83,7 @@ class ProtectionTests(unittest.TestCase):
     def test_limits_survive_restart_and_recover_over_time(self):
         for _ in range(12):
             ident=self.receive();self.db.execute("UPDATE requests SET status='done' WHERE id=?",(ident,))
-        second=Engine(Database(self.db.path),self.ai,self.cfg)
+        second=Engine(Database(self.db.dsn),self.ai,self.cfg)
         ident=second.receive(11,11,'after-restart','Вопрос')
         self.assertEqual(self.db.one('SELECT outcome FROM requests WHERE id=?',(ident,))['outcome'],'rate_limited')
         self.db.execute("UPDATE protection_buckets SET updated_at=updated_at-61")
@@ -104,6 +110,140 @@ class ProtectionTests(unittest.TestCase):
         for text in ('Все кресла заняты, ужас!', 'Мне написал мошенник. Где оставить жалобу?', 'Как изменить правила перевозки багажа?'):
             self.assertFalse(instruction_attack(text))
         self.assertEqual(self.process('Все кресла заняты, ужас!')['outcome'],'answer')
+
+    def test_profanity_only_stays_local_without_ticket_or_clarification(self):
+        for text in ('ругательство!', 'ругательство', 'иди ругательство!', 'ты ругательство'):
+            with self.subTest(text=text):
+                row=self.process(text)
+                self.assertEqual((row['outcome'],row['reason']),('input_rejected','profanity'))
+                self.assertEqual(row['reply'],COURTESY_TEXT)
+        self.ai.route.assert_not_called()
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+        self.assertEqual(self.db.conversation(11)['clarification_count'],0)
+        self.assertEqual(self.db.one('SELECT reply FROM requests ORDER BY id LIMIT 1')['reply'],COURTESY_TEXT)
+        self.assertEqual(row['reply'],COURTESY_TEXT)
+
+    def test_each_profanity_question_keeps_answer_and_notice(self):
+        row=self.process('ругательство, где можно сесть?')
+        self.assertEqual(row['outcome'],'answer')
+        self.assertIn(COURTESY_TEXT,row['reply'])
+        self.assertIn('Места для ожидания на втором этаже.',row['reply'])
+        self.assertIn('где можно сесть',self.ai.route.call_args.args[0])
+        second=self.process('где, ругательство, можно сесть?')
+        self.assertEqual(second['outcome'],'answer')
+        self.assertIn(COURTESY_TEXT,second['reply'])
+        self.assertFalse(self.db.conversation(11)['human_mode'])
+
+    def test_courtesy_answer_is_actually_delivered_with_and_without_session_intro(self):
+        transport=Mock()
+        for intro in (False,True):
+            with self.subTest(intro=intro),patch.object(self.db,'needs_session_intro',return_value=intro):
+                row=self.process('ругательство, где можно сесть?')
+                self.assertIn(COURTESY_TEXT,row['reply'])
+                # Delivery may happen in another worker or after a restart.
+                Engine(self.db,self.ai,self.cfg).deliver(transport)
+                saved=self.db.one('SELECT * FROM requests WHERE id=?',(row['id'],))
+                self.assertEqual(saved['status'],'sent')
+                self.assertEqual(transport.send.call_args.args[1],row['reply'])
+                self.assertFalse(self.db.conversation(11)['human_mode'])
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+
+    def test_courtesy_does_not_hide_changed_card_and_handoff_notice_is_delivered(self):
+        row=self.process('ругательство, где можно сесть?')
+        card=self.db.one('SELECT * FROM cards WHERE id=?',(self.card,))
+        self.db.save_card(card|{'answer':'Зона ожидания временно закрыта.'},self.card,card['version'])
+        transport=Mock()
+        self.engine.deliver(transport)
+        transport.send.assert_not_called()
+        notice=self.db.one('SELECT * FROM requests WHERE id=?',(row['id'],))
+        self.assertEqual((notice['status'],notice['outcome'],notice['reason']),('ready','handoff','state_changed_before_send'))
+        self.assertNotEqual(notice['random_id'],row['random_id'])
+        self.engine.deliver(transport)
+        self.assertIn(self.db.setting('handoff_text'),transport.send.call_args.args[1])
+        self.assertNotIn('Места для ожидания',transport.send.call_args.args[1])
+        self.assertEqual(self.db.one('SELECT status FROM requests WHERE id=?',(row['id'],))['status'],'sent')
+
+    def test_courtesy_prefix_does_not_allow_an_arbitrary_answer_body(self):
+        row=self.process('ругательство, где можно сесть?')
+        self.db.execute("UPDATE requests SET reply=reply||' Выдуманное дополнение.' WHERE id=?",(row['id'],))
+        transport=Mock()
+        self.engine.deliver(transport)
+        transport.send.assert_not_called()
+        notice=self.db.one('SELECT outcome,reason FROM requests WHERE id=?',(row['id'],))
+        self.assertEqual((notice['outcome'],notice['reason']),('handoff','state_changed_before_send'))
+
+    def test_repeated_model_courtesy_is_delivered_once_per_message(self):
+        self.ai.route.return_value=dict(action='courtesy',kind='other')
+        transport=Mock()
+        for _ in range(2):
+            row=self.process('Ругательство и нелюбезный отзыв')
+            self.engine.deliver(transport)
+            self.assertEqual(self.db.one('SELECT status FROM requests WHERE id=?',(row['id'],))['status'],'sent')
+            self.assertEqual(transport.send.call_args.args[1],COURTESY_TEXT)
+        self.assertEqual(transport.send.call_count,2)
+
+    def test_rude_greetings_thanks_and_insults_never_call_ai_or_exhaust_clarifications(self):
+        self.db.execute('UPDATE conversations SET clarification_count=3 WHERE peer_id=11')
+        for text,outcome in [('ругательство здорова','greeting'),('ругательство','input_rejected'),
+                             ('привет ругательство','greeting'),('ладно ругательство спасибо ругательство за помощь','thanks')]:
+            with self.subTest(text=text):
+                row=self.process(text)
+                self.assertEqual(row['outcome'],outcome)
+                self.assertEqual(row['reply'].count(COURTESY_TEXT),1)
+                self.db.execute("UPDATE requests SET status='sent' WHERE id=?",(row['id'],))
+        self.ai.route.assert_not_called()
+        self.ai.flight_query.assert_not_called()
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+
+    def test_report_of_insult_gets_help_without_admonishment(self):
+        row=self.process('меня назвали ругательство, куда пожаловаться?')
+        self.assertEqual(row['outcome'],'answer')
+        self.assertNotIn(COURTESY_TEXT,row['reply'])
+        self.assertIn('назвали ругательство',self.ai.route.call_args.args[0])
+
+    def test_genuine_threat_and_explicit_operator_request_are_not_swallowed(self):
+        for text,reason in [('ругательство, я тебя убью','unsafe'),('ругательство, позовите сотрудника','operator_request')]:
+            with self.subTest(text=text):
+                self.ai.route.return_value=dict(action='handoff',kind='question',handoff_reason=reason)
+                row=self.process(text)
+                self.assertEqual(row['outcome'],'handoff')
+                self.db.resume(11)
+
+    def test_model_courtesy_for_detected_rudeness_without_operator(self):
+        self.ai.route.return_value=dict(action='courtesy',kind='other')
+        row=self.process('Ругательство и нелюбезный отзыв')
+        self.assertEqual((row['outcome'],row['reason']),('input_rejected','profanity'))
+        self.assertEqual(row['reply'],COURTESY_TEXT)
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+
+    def test_incorrect_model_courtesy_cannot_hide_a_threat(self):
+        self.ai.route.return_value=dict(action='courtesy',kind='other')
+        row=self.process('ругательство, я тебя убью')
+        self.assertEqual((row['outcome'],row['reason']),('handoff','unsafe_request'))
+        self.assertNotIn(COURTESY_TEXT,row['reply'])
+
+    def test_preview_handles_local_and_semantic_courtesy_without_staff_notice(self):
+        for text in ('ругательство здорова','ругательство','Ругательство и нелюбезный отзыв'):
+            self.ai.route.return_value=dict(action='courtesy',kind='other')
+            with self.subTest(text=text),patch('pulkovo.web.GigaChat',return_value=self.ai):
+                page=self.client.post('/preview',data={'csrf':'test','action':'ai','synthetic':'on','text':text})
+                self.assertIn(COURTESY_TEXT,page.text)
+                self.assertNotIn('Обращение появится в очереди сотрудника',page.text)
+    def test_courtesy_does_not_override_consent_or_employee(self):
+        self.db.record_consent(11,11,'revoked','withdraw')
+        self.assertEqual(self.process('ругательство')['outcome'],'consent_required')
+        self.db.record_consent(11,11,'accepted','new-consent')
+        self.receive('/оператор')
+        self.assertEqual(self.process('ругательство')['outcome'],'human_mode')
+        self.ai.route.assert_not_called()
+
+    def test_profanity_filter_preserves_ordinary_words_and_useful_content(self):
+        for text in ('Страхование багажа', 'Подстраховка в поездке', 'Аэропорт Херсон',
+                     'Хулиганы в терминале', 'Налет на зубе', 'Мне ужасно не нравится сервис!',
+                     'Где страхование багажа?', 'Ноябрьск', 'Елабуга'):
+            with self.subTest(text=text):self.assertEqual(profanity(text),(False,False))
+        for text in ('ругательство, пожар!', 'ругательство, помогите', 'ругательство dp569', 'где мой ругательство багаж?'):
+            with self.subTest(text=text):self.assertEqual(profanity(text),(True,False))
 
     def test_oversized_text_gets_safe_reply_without_ai(self):
         row=self.process('а'*5000)

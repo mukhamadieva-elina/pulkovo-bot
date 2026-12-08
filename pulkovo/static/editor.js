@@ -1,11 +1,11 @@
 (() => {
   const answer = document.getElementById('answer-text');
   const editor = document.getElementById('answer-editor');
-  const choice = document.getElementById('resource-choice');
-  const insert = document.getElementById('insert-resource');
+  const picker = document.querySelector('[data-resource-picker]');
+  const options = [...document.querySelectorAll('[data-resource-option]')];
   if (!answer || !editor) return;
   const form = document.getElementById('answer-form');
-  const resources = new Map([...choice?.options || []].filter(o => o.value).map(o => [o.value, {key:o.value,value:o.dataset.value,label:o.dataset.label}]));
+  const resources = new Map(options.map(o => [o.dataset.key, {key:o.dataset.key,value:o.dataset.value,label:o.dataset.label}]));
   let bookmark;
 
   function fieldNode(resource) {
@@ -94,6 +94,7 @@
   // В тексте видны текущие значения, названия доступны при наведении.
   answer.hidden = true;
   editor.hidden = false;
+  if (picker) picker.hidden = false;
   document.getElementById('answer-label').removeAttribute('for');
   document.getElementById('answer-hint').hidden = false;
   sync();
@@ -134,18 +135,28 @@
   editor.addEventListener('drop', event => event.preventDefault());
   form.addEventListener('submit', sync);
 
-  choice?.addEventListener('change', () => {
-    const resource = resources.get(choice.value);
-    document.getElementById('resource-preview').textContent = resource?.value || '';
-    insert.disabled = !resource;
+  document.getElementById('resource-search')?.addEventListener('input', event => {
+    const query = event.target.value.trim().toLocaleLowerCase('ru');
+    let visible = 0;
+    for (const option of options) {
+      option.hidden = !(option.dataset.label + ' ' + option.dataset.value).toLocaleLowerCase('ru').includes(query);
+      if (!option.hidden) visible++;
+    }
+    document.getElementById('resource-empty').hidden = visible > 0;
   });
-  insert?.addEventListener('click', () => {
-    const resource = resources.get(choice.value);
+  picker?.addEventListener('click', event => {
+    const button = event.target.closest('[data-insert-resource]');
+    const resource = button && resources.get(button.dataset.insertResource);
     if (!resource) return;
     restoreSelection();
-    // insertHTML сохраняет вставку в стандартной истории отмены редактора.
-    document.execCommand('insertHTML', false, fieldNode(resource).outerHTML + '&nbsp;');
+    // Preserve native undo and the stable resource reference in the saved text.
+    const before = document.createRange();
+    before.selectNodeContents(editor);
+    before.setEnd(bookmark.startContainer, bookmark.startOffset);
+    const spacing = /\S$/.test(before.toString()) ? '&nbsp;' : '';
+    document.execCommand('insertHTML', false, spacing + fieldNode(resource).outerHTML + '&nbsp;');
     rememberSelection();
     sync();
+    document.getElementById('resource-insert-status').textContent = 'Добавлено: ' + resource.label;
   });
 })();

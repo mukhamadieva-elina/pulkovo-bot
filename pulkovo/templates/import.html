@@ -1,9 +1,36 @@
 {% extends 'base.html' %}{% block content %}
 <section class="panel"><div class="section-head"><h2>{{'Проверка перед импортом' if preview else 'Добавить вопросы из Excel'}}</h2><a class="button" href="/import/template.xlsx">Скачать шаблон .xlsx</a></div>
-<p class="muted">Загрузка проходит в два шага: сначала проверка и предпросмотр, затем добавление черновиков. Опубликуйте готовые ответы в разделе «База знаний».</p>
-{% if preview %}<p>В файле: <strong>{{preview|length}}</strong> карточек. Уже есть в базе: <strong>{{preview|selectattr('already_exists')|list|length}}</strong> — они будут пропущены.</p>
-<form method="post" action="/import/commit"><input type="hidden" name="csrf" value="{{csrf}}"><button class="primary">Добавить новые черновики</button> <a href="/import">Отмена</a></form>
-<table><thead><tr><th>Вопрос</th><th>Что произойдёт</th></tr></thead><tbody>{% for c in preview %}<tr><td>{{c.title}}<small>{{c.topic|topic_label}} · {{c.source}}</small></td><td>{% if c.already_exists %}<span class="badge">Уже есть — пропустим</span>{% else %}<span class="badge">Новый черновик</span><small>{{c.issues|join(' ') or 'Перед публикацией проверьте ответ'}}</small>{% endif %}</td></tr>{% endfor %}</tbody></table>
+<p class="muted">Сначала проверьте изменения, затем подтвердите импорт. Новые карточки и измененные ответы сохранятся черновиками. При смене только темы статус публикации сохранится.</p>
+{% if preview %}
+{% set labels = {'new':'Новая карточка', 'topic':'Изменение темы', 'answer':'Изменение ответа', 'variants':'Изменение формулировок', 'unchanged':'Без изменений', 'ambiguous':'Нужно выбрать карточку'} %}
+<p>Всего строк: <strong>{{preview|length}}</strong>. Новых: <strong>{{preview|selectattr('action','equalto','new')|list|length}}</strong>. Обновится: <strong>{{preview|rejectattr('action','in',['new','unchanged','ambiguous'])|list|length}}</strong>. Без изменений: <strong>{{preview|selectattr('action','equalto','unchanged')|list|length}}</strong>. Требуют выбора: <strong>{{preview|selectattr('action','equalto','ambiguous')|list|length}}</strong>.</p>
+<p class="small muted">При изменении ответа или других формулировок карточка перестанет использоваться ботом до проверки и повторной публикации. Предыдущий текст останется в истории версий.</p>
+<form method="post" action="/import/commit"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="import_token" value="{{import_token}}">
+<div class="table-panel"><table><thead><tr><th>Вопрос из Excel</th><th>Что изменится</th></tr></thead><tbody>
+{% for row in preview %}{% set c=row.card %}
+<tr><td>{{c.title}}<small>{{c.topic}} · {{c.source}}</small></td><td>
+<span class="badge">{{labels[row.action]}}</span>
+{% if row.action == 'ambiguous' %}
+<label>Какую карточку обновить?
+<select name="choice_{{loop.index0}}" required><option value="">Выберите карточку</option>
+{% for old in row.candidates %}<option value="{{old.id}}">№ {{old.id}} · {{old.topic}} · {{labels[old.action]}}</option>{% endfor %}
+<option value="skip">Пропустить эту строку</option></select></label>
+<p class="small muted">В базе несколько одинаковых вопросов. Сравните карточки ниже; изменится только выбранная.</p>
+{% endif %}
+{% for old in row.candidates %}
+{% if row.action == 'ambiguous' or old.changes %}
+<details {% if row.action != 'ambiguous' %}open{% endif %}><summary>{% if row.action == 'ambiguous' %}Карточка № {{old.id}} · {{old.topic}}: {% endif %}{{labels[old.action]}}</summary>
+{% if 'topic' in old.changes %}<p><strong>Тема:</strong> {{old.topic}} → {{c.topic}}</p>{% endif %}
+{% if 'answer' in old.changes or row.action == 'ambiguous' %}<p><strong>Ответ в базе:</strong></p><div style="white-space:pre-wrap">{{old.answer or 'Ответ не заполнен'}}</div>{% endif %}
+{% if 'answer' in old.changes %}<p><strong>Ответ из Excel:</strong></p><div style="white-space:pre-wrap">{{c.answer or 'Ответ не заполнен'}}</div>{% endif %}
+{% if 'variants' in old.changes %}<p><strong>Другие формулировки в базе:</strong> {{old.variants|join('; ') or 'Нет'}}</p><p><strong>Из Excel:</strong> {{c.question_variants|join('; ')}}</p>{% endif %}
+{% if 'answer' in old.changes or 'variants' in old.changes %}<p class="small muted">Сохранится черновиком для проверки.</p>{% elif 'topic' in old.changes %}<p class="small muted">Статус публикации и ответ сохранятся.</p>{% endif %}
+</details>{% endif %}
+{% endfor %}
+{% if row.action == 'new' %}<p class="small muted">Новый черновик</p><div style="white-space:pre-wrap">{{c.answer or 'Ответ не заполнен'}}</div>{% endif %}
+{% if row.action != 'unchanged' and c.issues %}<p class="small muted">{{c.issues|join(' ')}}</p>{% endif %}
+</td></tr>{% endfor %}</tbody></table></div>
+<div class="actions"><button class="primary">Подтвердить импорт</button> <a href="/import">Загрузить другой файл / отменить</a></div></form>
 {% else %}<form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><label>Файл Excel (.xlsx, до 10 МБ)<input type="file" name="file" accept=".xlsx" required></label><button class="primary">Проверить файл</button></form>{% endif %}</section>
 <section class="panel"><h2>Как заполнить файл</h2>
 <p>Лист должен называться <strong>База знаний</strong>. В первой строке — названия столбцов. Ниже — один вопрос и один ответ в каждой строке. Используйте обычный текст, без формул и объединённых ячеек.</p>
@@ -12,14 +39,15 @@
 <p><strong>Обязательно:</strong> заполнить тему и вопрос. Ответ можно оставить пустым для последующего редактирования, но такую карточку нельзя опубликовать.</p>
 <p class="small muted">Для темы используйте короткое название, например «Багаж и ручная кладь» или «Парковка и транспорт». Перечислять все разделы через разделитель не нужно.</p>
 <details><summary>Необязательные столбцы и повторная загрузка</summary>
-<ul><li><strong>Код</strong> — постоянный уникальный код карточки, например parking_payment. При повторной загрузке тот же код будет пропущен даже после переименования файла или перестановки строк. Код должен быть уникальным для всей базы.</li><li><strong>Другие формулировки</strong> — варианты вопроса, каждый с новой строки внутри одной ячейки.</li><li><strong>Условия</strong> — когда подходит этот ответ.</li></ul>
-<p>Если код не задан, карточка определяется по сочетанию темы и вопроса. Изменение темы или вопроса создаст новую карточку. Повторная загрузка <strong>не обновляет существующие ответы</strong>: редактируйте их в админке, где сохраняется история версий.</p>
+<p>Необязательный столбец <strong>Другие формулировки</strong>: варианты вопроса, каждый с новой строки внутри одной ячейки.</p>
+<p>Совпадение определяется по вопросу, без учета регистра и лишних пробелов. Если поменялась только тема, она обновится в существующей карточке. Измененный ответ или другие формулировки сохранятся черновиком, предыдущая версия останется в истории. Пустая ячейка «Другие формулировки» сохраняет варианты из базы. Новый вопрос создаст новую карточку. Если найдено несколько одинаковых вопросов, выберите карточку или пропустите строку. Внутренние записи сопоставляются отдельно от публичных.</p>
+<p>Повторная загрузка сверяет файл с текущей базой. Даже ранее загруженный файл может изменить карточки, если после импорта их редактировали вручную: проверьте предпросмотр.</p>
 <p>Допускается до 5000 строк на листе. Файлы .xls, .csv и .xlsm не поддерживаются — сохраните их как .xlsx.</p>
 </details>
 <details><summary>Исходный формат заказчика тоже поддерживается</summary>
 <p>Обязательный лист <strong>Обновл. таблица</strong>: первая строка — заголовок; столбец A — тема или подраздел, B — вопрос, C — ответ. Строка только с A задаёт раздел. Объединённые вопросы в B сохраняются с вариантами ответов и пометкой для проверки.</p>
-<p>Необязательные листы: <strong>КОВЕР ответы</strong> (A — вопрос, B — ответ) и <strong>Полезные контакты</strong> (первая строка — заголовок, A — название, B — контакт). Контакты загружаются как внутренние записи.</p>
-<p>Для этого старого формата совпадение определяется по имени файла, листу и номеру строки. Не переставляйте строки для обновления: существующие записи не перезаписываются, а переименование файла может создать дубли. Для новых загрузок удобнее использовать шаблон выше. Если в файле есть лист «База знаний», импортируется только он.</p>
+<p>Необязательный лист: <strong>Полезные контакты</strong> (первая строка — заголовок, A — название, B — контакт). Контакты загружаются как внутренние записи.</p>
+<p>Для этого формата действуют те же правила сопоставления по вопросу. Имя файла и порядок строк не влияют на поиск совпадений. В одном файле вопрос не должен повторяться. Для новых загрузок удобнее использовать шаблон выше. Если в файле есть лист «База знаний», импортируется только он.</p>
 </details></section>
 {% if reports %}<section class="panel"><h3>Последние загрузки</h3>{% for r in reports %}<p>{{r.created_at|date}} · {{r.filename}}</p>{% endfor %}</section>{% endif %}
 {% endblock %}

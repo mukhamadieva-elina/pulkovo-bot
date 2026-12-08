@@ -2,15 +2,18 @@ import json
 import time
 
 from .ai import AIError, AccessStopped, download_image
-from .consent import consent_configured, consent_message, is_typed_consent
+from .consent import consent_configured, consent_message, is_typed_consent, is_typed_decline
 from .search import searcher
 from .dialogue_rules import SESSION_INTRO, GREETING_PROMPT, THANKS_TEXT, FAREWELL_TEXT, FEEDBACK_THANKS_TEXT, is_greeting, is_thanks, is_farewell, without_opening_greeting
-from .feedback import Feedback
+from .feedback import Feedback, message_random_id
 from .flights import SHARED_BOARD, answer_query, previous_query
 from .flight_intent import flight_input
-from .routing import STAFF_REASONS, handoff_reason, needs_full_catalog
+from .routing import STAFF_REASONS, handoff_reason, needs_full_catalog, selections, selected_cards, combined_reply
 from .protection import Protection, instruction_attack, UNSAFE_TEXT, TOO_LONG_TEXT, AI_LIMIT_TEXT
 from .keyboards import reply_keyboard
+from .moderation import COURTESY_TEXT, analyze, protect_decision
+from .diagnostics import record_processing_error
+from .passenger_intents import wants_staff, emergency, emergency_reply
 
 
 def keyboard(buttons):
@@ -45,18 +48,24 @@ class Engine:
         commands = {"/оператор":"operator","оператор":"operator","сотрудник":"operator","связаться с сотрудником":"operator","/отозвать":"revoke","отозвать согласие":"revoke"}
         if text.strip().lower() in commands:
             control = {"action":commands[text.strip().lower()]}
-        if control.get("action") not in ("agree","decline","revoke","operator","feedback"):
+        if control.get("action") not in ("agree","decline","revoke","operator","feedback","feedback_open"):
             control = {}
         elif control.get('action')=='agree':
             control={'action':'agree','version':str(control.get('version',''))[:100]}
-        elif control.get('action')!='feedback':
+        elif control.get('action') not in ('feedback','feedback_open'):
             control={'action':control['action']}
-        if control.get('action') == 'feedback':
+        if control.get('action') in ('feedback','feedback_open'):
             control={key:str(control.get(key,''))[:100] for key in ('action','token','rating')}
+        if not control and wants_staff(text):
+            control={'action':'operator'}
+        if not control and not attachments and is_typed_decline(text) and self.db.consent_offer(peer_id):
+            control={'action':'decline'}
         if not control and not attachments and is_typed_consent(text):
             offer=self.db.consent_offer(peer_id)
             if offer:
                 control={'action':'agree','version':offer['consent_prompt_version'],'source':'text','prompt_id':offer['id']}
+        if not control and (urgent:=emergency(text[:4096])):
+            control={'local_intent':urgent}
         if not control and not attachments and is_farewell(text):
             control={'local_intent':'farewell'}
         elif not control and not attachments and is_thanks(text):
@@ -71,12 +80,12 @@ class Engine:
             text=text[:4096]
             if not control:
                 control={'input_too_long':True}
-        ident=self.db.enqueue(peer_id,user_id,event_key,text,attachments,json.dumps(control),vk_cmid=vk_cmid,vk_date=vk_date,is_feedback=control.get('action')=='feedback',protect=True)
+        ident=self.db.enqueue(peer_id,user_id,event_key,text,attachments,json.dumps(control),vk_cmid=vk_cmid,vk_date=vk_date,is_feedback=control.get('action') in ('feedback','feedback_open'),protect=True)
         if ident is None:
             return None
         request = self.db.one("SELECT * FROM requests WHERE id=?",(ident,))
         if control.get("action") in ("decline","operator"):
-            self.db.handoff(request,"user_requested_operator")
+            self.db.handoff(request,'consent_declined' if control['action']=='decline' else 'user_requested_operator')
         return request["id"]
 
     def is_own_reply(self, message):
@@ -104,29 +113,36 @@ class Engine:
             return False
         return self.db.staff_replied(peer,event_key,admin_id,int(message.get('conversation_message_id') or 0),int(message.get('date') or time.time()),expected_ticket_id=expected_ticket_id,text=message.get('text'),attachments=message.get('display_attachments'),history_only=history_only)
 
-    def prepare(self, request, outcome, reply=None, *, reason="", card=None, decision=None, generation=None, usage=None, keys=None, include_links=False):
+    def prepare(self, request, outcome, reply=None, *, reason="", card=None, decision=None, generation=None, usage=None, keys=None, include_links=False, answer_cards=None):
         decision, usage = decision or {}, usage or {}
         intro=''
         session_intro=self.db.settings().get('session_intro',SESSION_INTRO).strip()
         if reply and outcome in ('answer','clarify','greeting','handoff'):
             reply = without_opening_greeting(reply)
+        if reply and request.get('_courtesy_notice'):
+            reply = COURTESY_TEXT+'\n\n'+reply
         if keys is None and reply and ((outcome=='answer' and card) or include_links):
             keys=reply_keyboard(reply,self.db.all("SELECT value,label,visibility FROM resources WHERE visibility='public'"))
+        if reply and outcome=='answer':
+            keys=Feedback(self.db).offer_keyboard(request,keys)
         if reply and outcome in ('answer','clarify','greeting','handoff','flight_info','consent_required','consent_accepted') and self.db.needs_session_intro(request):
             intro=session_intro
             if intro:
                 reply=intro if outcome=='greeting' else intro+'\n\n'+reply
+                if outcome=='greeting' and request.get('_courtesy_notice'):
+                    reply+='\n\n'+COURTESY_TEXT
         self.db.execute("UPDATE requests SET status=?,outcome=?,reason=?,reply=?,intro_text=?,keyboard=?,card_id=?,card_version=?,topic=?,intent=?,tone=?,ai_generation=?,prompt_tokens=?,completion_tokens=?,updated_at=? WHERE id=?", (
             "ready" if reply else "done",outcome,reason,reply,intro,keys or self.normal_keyboard(),card["id"] if card else None,card["version"] if card else None,card["topic"] if card else decision.get("topic"),str(decision.get("intent",""))[:250],decision.get("tone"),generation,int(usage.get("prompt_tokens",0)),int(usage.get("completion_tokens",0)),time.time(),request["id"]))
+        self.db.execute('UPDATE requests SET answer_cards=? WHERE id=?',(json.dumps(answer_cards or [],ensure_ascii=False),request['id']))
         self.db.refresh_ticket_topics(request['peer_id'])
         if outcome=='consent_required':
             shown=json.loads(json.loads(keys)['buttons'][0][0]['action']['payload'])['version']
             self.db.execute('UPDATE requests SET consent_prompt_version=?,consent_prompt_generation=? WHERE id=?',
                 (shown,self.db.conversation(request['peer_id'])['generation'],request['id']))
 
-    def to_human(self, request, reason, decision=None, usage=None, card=None):
+    def to_human(self, request, reason, decision=None, usage=None, card=None, reply=None):
         self.db.handoff(request,reason)
-        self.prepare(request,"handoff",self.db.setting("handoff_text"),reason=reason,decision=decision,usage=usage,card=card)
+        self.prepare(request,"handoff",reply or self.db.setting("handoff_text"),reason=reason,decision=decision,usage=usage,card=card)
 
     def thank(self, request, generation, usage=None):
         self.db.execute('UPDATE conversations SET clarification_count=0 WHERE peer_id=?',(request['peer_id'],))
@@ -138,8 +154,15 @@ class Engine:
             return
         start = time.monotonic()
         peer = request["peer_id"]
+        stage = 'input'
+        usage = {'prompt_tokens':0,'completion_tokens':0}
+        generation = None
         try:
             action = json.loads(request["payload"] or "{}").get("action")
+            if action == 'feedback_open':
+                opened=Feedback(self.db).open(peer,json.loads(request['payload']).get('token',''))
+                self.prepare(request,'feedback_open' if opened else 'feedback_unavailable')
+                return
             if action == 'feedback':
                 result=Feedback(self.db).vote(peer,json.loads(request['payload']))
                 self.prepare(request,'feedback' if result=='accepted' else 'feedback_'+result,FEEDBACK_THANKS_TEXT if result=='accepted' else None)
@@ -171,6 +194,11 @@ class Engine:
                     message = 'Согласие сохранено. Автоматические ответы временно отключены. При необходимости напишите /оператор.'
                 self.prepare(request,"consent_accepted",message)
                 return
+            intent=json.loads(request['payload'] or '{}').get('local_intent')
+            urgent=intent if intent in ('emergency_child','emergency_safety') else emergency(request['text'])
+            if urgent:
+                self.to_human(request,urgent,reply=emergency_reply(urgent))
+                return
             conversation = self.db.conversation(peer)
             if conversation["human_mode"]:
                 self.prepare(request,"human_mode",reason="awaiting_operator")
@@ -201,14 +229,34 @@ class Engine:
             if instruction_attack(request['text']):
                 self.prepare(request,'input_rejected',UNSAFE_TEXT if protection.notice(peer,'instruction_attempt') else None,reason='instruction_attempt')
                 return
+            moderation = analyze(request['text'])
+            if moderation.notify:
+                if moderation.local_intent == 'profanity' and not json.loads(request['attachments']):
+                    self.prepare(request,'input_rejected',COURTESY_TEXT,reason='profanity')
+                    return
+                request = dict(request, _courtesy_notice=True)
+                if not json.loads(request['attachments']):
+                    if moderation.local_intent == 'thanks':
+                        self.thank(request,conversation['generation'])
+                        return
+                    if moderation.local_intent in ('greeting','farewell'):
+                        self.prepare(request,moderation.local_intent,
+                            GREETING_PROMPT if moderation.local_intent == 'greeting' else FAREWELL_TEXT,
+                            generation=conversation['generation'])
+                        return
             attachments = json.loads(request['attachments'])
             if not attachments and request['text'].strip():
                 attachments = self.db.pending_photo(request, conversation['generation'])
-            if len(attachments) > 3 or any(a.get('type') != 'photo' for a in attachments):
-                self.to_human(request,'unsupported_attachment')
+            # A sticker is conversational decoration, never a request for staff.
+            attachments=[a for a in attachments if a.get('type')!='sticker']
+            if not attachments and not request['text'].strip() and json.loads(request['attachments']):
+                self.prepare(request,'reaction',reason='sticker')
+                return
+            if len(attachments)>3 or any(a.get('type')!='photo' for a in attachments):
+                self.prepare(request,'attachment_help','Пока я могу прочитать текст и фотографии. Напишите Ваш вопрос текстом или отправьте до трех фотографий.',reason='unsupported_attachment',generation=conversation['generation'])
                 return
             history = self.db.history(peer)
-            if attachments and not request['text'].strip() and not history:
+            if attachments and not request['text'].strip():
                 if conversation['clarification_count'] >= int(settings['max_clarifications']):
                     self.to_human(request,'clarification_limit')
                 else:
@@ -227,6 +275,7 @@ class Engine:
                 else:
                     query, interpret = flight_input(request['text'],previous)
                 if interpret:
+                    stage = 'flight_intent'
                     if self.config.external_user_data:
                         limit=protection.reserve_ai(peer)
                         if limit:
@@ -243,15 +292,19 @@ class Engine:
                             raise AccessStopped('Диалог изменен во время разбора вопроса')
                     except AccessStopped:
                         raise
-                    except AIError:
+                    except AIError as exc:
                         if not guard():
                             raise AccessStopped('Диалог изменен во время разбора вопроса')
+                        for key in usage:
+                            usage[key] += int(exc.usage.get(key,0))
+                        record_processing_error(self.db,request,exc,stage)
                         if previous:
                             self.db.execute('UPDATE requests SET flight_query=? WHERE id=?',(json.dumps(previous),request['id']))
                         self.prepare(request,'clarify','Уточните, пожалуйста, номер рейса или город и день, который Вас интересует?',
                             reason='flight_interpretation_failed',generation=generation,usage=usage)
                         return
                 if query is not None:
+                    stage = 'flight_board'
                     result = answer_query(query, self.flight_board)
                     if not self.db.allowed(peer, conversation['generation']) or not consent_configured(self.db.settings()):
                         self.prepare(request, 'cancelled', reason='state_changed_before_send')
@@ -269,13 +322,16 @@ class Engine:
             if limit:
                 self.prepare(request,'rate_limited',AI_LIMIT_TEXT if protection.notice(peer,limit) else None,reason=limit)
                 return
+            stage = 'knowledge_base'
             cards = self.db.cards(eligible=True)
             if not cards:
                 self.to_human(request,"no_published_cards")
                 return
             descriptions = []
             for attachment in attachments:
+                stage = 'image_download'
                 image = download_image(attachment["url"],guard)
+                stage = 'image_description'
                 description, image_usage = self.ai.describe_image(image,request["text"],guard)
                 descriptions.append(description)
                 for key in usage:
@@ -286,12 +342,14 @@ class Engine:
                 self.to_human(request,"empty_message")
                 return
             strategy = settings["search_strategy"]
+            stage = 'search'
             if strategy not in self.searches:
                 self.searches[strategy] = searcher(strategy,self.db)
             query = "\n".join([request["text"]] + descriptions + [h["text"] for h in history] + [description for h in history for description in h.get('image_descriptions',[])])
             candidates = self.searches[strategy].select(query,cards,int(settings["search_limit"]))
             for card in candidates:
                 card["rendered_answer"] = self.db.render_answer(card)
+            stage = 'routing'
             decision = self.ai.route(request["text"],candidates,history,descriptions,guard)
             if strategy != "full" and needs_full_catalog(decision) and len(candidates) < len(cards):
                 for key in usage:
@@ -299,21 +357,33 @@ class Engine:
                 for card in cards:
                     card["rendered_answer"] = self.db.render_answer(card)
                 candidates = cards
+                stage = 'routing_full_catalog'
                 decision = self.ai.route(request["text"],candidates,history,descriptions,guard)
             if descriptions and decision['action']=='handoff' and decision['kind']!='thanks' and decision.get('handoff_reason') not in STAFF_REASONS and conversation['clarification_count']<int(settings['max_clarifications']):
                 # Для фото сначала выясняем вопрос, если модель лишь не нашла ответ.
                 for key in usage:
                     usage[key] += int(decision.get("usage",{}).get(key,0))
+                stage = 'photo_clarification'
                 decision=self.ai.clarify_photo(request['text'],descriptions,history,guard)
             for key in usage:
                 usage[key] += int(decision.get("usage",{}).get(key,0))
             if not guard():
                 raise AccessStopped("Диалог изменён во время обработки")
-            card = next((c for c in candidates if c["id"] == decision.get("card_id")),None)
+            stage = 'prepare_reply'
+            decision = protect_decision(decision,request['text'])
+            chosen=selected_cards(decision,candidates)
+            card=chosen[0] if chosen else None
+            staff_card=next((c for c in chosen if c['action']=='handoff'),card)
             if decision['action']=='acknowledge' and decision['kind']=='thanks':
                 self.thank(request,generation,usage)
-            elif reason := handoff_reason(decision,card):
-                self.to_human(request,reason,decision,usage,card)
+            elif decision['action']=='courtesy':
+                # Semantic fallback for insults missed by the local dictionary.
+                request = dict(request, _courtesy_notice=False)
+                self.prepare(request,'input_rejected',COURTESY_TEXT,reason='profanity',usage=usage)
+            elif decision['action']=='off_topic' or decision.get('handoff_reason')=='out_of_scope' or decision.get('reason')=='courtesy_not_supported':
+                self.prepare(request,'off_topic','Я помогаю с вопросами об аэропорте Пулково. Напишите, что Вас интересует.',reason='out_of_scope',generation=generation,usage=usage)
+            elif reason := handoff_reason(decision,staff_card):
+                self.to_human(request,reason,decision,usage,staff_card)
             elif decision["action"] == "clarify":
                 if conversation["clarification_count"] >= int(settings["max_clarifications"]):
                     self.to_human(request,"clarification_limit",decision,usage)
@@ -322,20 +392,37 @@ class Engine:
                     self.prepare(request,"clarify",decision["question"],decision=decision,generation=generation,usage=usage)
             elif card:
                 self.db.execute("UPDATE conversations SET clarification_count=0 WHERE peer_id=?",(peer,))
-                self.prepare(request,"answer",card["rendered_answer"],card=card,decision=decision,generation=generation,usage=usage)
+                choices=selections(decision)
+                body=combined_reply(chosen,choices)
+                if len(body)>3500:
+                    self.prepare(request,'clarify','Какой из Ваших вопросов разобрать первым?',generation=generation,usage=usage)
+                    return
+                snapshots=[dict(card_id=c['id'],version=c['version'],answer_scope=choice.get('answer_scope','exact')) for c,choice in zip(chosen,choices)]
+                self.prepare(request,'answer',body,reason='general_guidance' if len(choices)==1 and choices[0].get('answer_scope')=='general' else '',
+                    card=card,decision=decision,generation=generation,usage=usage,answer_cards=snapshots)
             else:
                 self.to_human(request,"invalid_decision")
         except AccessStopped:
             self.prepare(request,"cancelled",reason="consent_or_dialogue_changed")
-        except (AIError, ValueError, RuntimeError, KeyError,TypeError):
-            self.to_human(request,"processing_error")
-            self.db.execute("UPDATE requests SET error='Ошибка обработки; проверьте настройки и доступность API' WHERE id=?",(request["id"],))
+        except (AIError, ValueError, RuntimeError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            if isinstance(exc,AIError):
+                for key in usage:
+                    usage[key] += int(exc.usage.get(key,0))
+            if generation is not None and (not self.db.allowed(peer,generation) or not consent_configured(self.db.settings())):
+                self.prepare(request,'cancelled',reason='consent_or_dialogue_changed',usage=usage)
+            elif isinstance(exc,AIError) and exc.retryable and generation is not None:
+                self.prepare(request,'processing_unavailable',
+                    'Сейчас не удалось обработать вопрос. Попробуйте отправить его чуть позже. Если помощь нужна срочно, напишите /оператор.',
+                    reason='ai_temporarily_unavailable',generation=generation,usage=usage)
+            else:
+                self.to_human(request,"processing_error",usage=usage)
+            record_processing_error(self.db,request,exc,stage)
         finally:
             self.db.execute("UPDATE requests SET duration_ms=? WHERE id=?",(int((time.monotonic()-start)*1000),request["id"]))
 
     def claim(self):
         with self.db.connect() as con:
-            con.execute("BEGIN IMMEDIATE")
+            con.lock_writes()
             row = con.execute("SELECT * FROM requests r WHERE status='pending' AND NOT EXISTS(SELECT 1 FROM requests p WHERE p.peer_id=r.peer_id AND p.id<r.id AND p.status IN ('pending','processing','ready','sending')) ORDER BY id LIMIT 1").fetchone()
             if not row:
                 return None
@@ -344,7 +431,7 @@ class Engine:
 
     def deliver(self, transport):
         with self.db.connect() as con:
-            con.execute("BEGIN IMMEDIATE")
+            con.lock_writes()
             row = con.execute("SELECT * FROM requests WHERE status='ready' AND (send_attempts=0 OR updated_at<?) ORDER BY id LIMIT 1",(time.time()-10,)).fetchone()
             if not row:
                 return False
@@ -353,30 +440,51 @@ class Engine:
         if self.db.conversation(request['peer_id'])['bot_paused_until']>time.time() and request['outcome'] not in ('consent_revoked','consent_accepted','feedback','handoff'):
             self.db.execute("UPDATE requests SET status='cancelled',reply=NULL,reason='bot_paused' WHERE id=?",(request['id'],))
             return True
-        if request['outcome'] in ('thanks','greeting','farewell'):
+        if request['outcome'] in ('thanks','greeting','farewell','staff_timeout'):
             current=self.db.conversation(request['peer_id'])
-            if current['human_mode'] or current['generation']!=request['ai_generation']:
+            superseded=request['outcome']=='staff_timeout' and self.db.one("SELECT 1 FROM requests WHERE peer_id=? AND id>? AND input_type!='service'",(request['peer_id'],request['id']))
+            if current['human_mode'] or current['generation']!=request['ai_generation'] or superseded:
                 self.db.execute("UPDATE requests SET status='cancelled',reply=NULL WHERE id=?",(request['id'],))
                 return True
         elif request["ai_generation"] is not None:
-            card = self.db.one("SELECT * FROM cards WHERE id=?",(request["card_id"],)) if request["card_id"] else None
-            current_mode = "cover" if self.db.setting("cover_mode")=="true" else "normal"
-            stale_card = request["card_id"] and (not card or card["status"] != "published" or card["visibility"] != "public" or card["version"] != request["card_version"] or card["mode"] not in ("any",current_mode))
-            if card and not stale_card:
+            refs=json.loads(request.get('answer_cards') or '[]')
+            if not refs and request['card_id']:
+                refs=[dict(card_id=request['card_id'],version=request['card_version'],answer_scope='general' if request['reason']=='general_guidance' else 'exact')]
+            stale_card=False
+            live=[]
+            for ref in refs:
+                current=self.db.one('SELECT * FROM cards WHERE id=?',(ref['card_id'],))
+                if not current or current['status']!='published' or current['visibility']!='public' or current['version']!=ref['version']:
+                    stale_card=True
+                    break
                 try:
-                    rendered = self.db.render_answer(card)
-                    # The saved prefix must not mask a changed card or resource.
-                    body=request['reply']
-                    prefix=request['intro_text']+'\n\n' if request.get('intro_text') else ''
-                    stale_card=bool(prefix and not body.startswith(prefix))
-                    if prefix and body.startswith(prefix):
-                        body=body[len(prefix):]
-                    stale_card=stale_card or body not in (rendered, without_opening_greeting(rendered))
+                    current['rendered_answer']=self.db.render_answer(current)
+                    live.append(current)
                 except ValueError:
-                    stale_card = True
-            if not self.db.allowed(request["peer_id"],request["ai_generation"]) or not consent_configured(self.db.settings()) or stale_card:
+                    stale_card=True
+                    break
+            if refs and not stale_card:
+                rendered=combined_reply(live,refs)
+                body=request['reply']
+                prefix=request['intro_text']+'\n\n' if request.get('intro_text') else ''
+                stale_card=bool(prefix and not body.startswith(prefix))
+                if prefix and body.startswith(prefix):
+                    body=body[len(prefix):]
+                expected={rendered,without_opening_greeting(rendered)}
+                expected|={COURTESY_TEXT+'\n\n'+answer for answer in expected}
+                stale_card=stale_card or body not in expected
+            permitted = self.db.allowed(request["peer_id"],request["ai_generation"]) and consent_configured(self.db.settings())
+            if not permitted or stale_card:
                 self.db.execute("UPDATE requests SET status='cancelled',reason='state_changed_before_send' WHERE id=?",(request["id"],))
                 self.db.handoff(request,"state_changed_before_send")
+                if permitted:
+                    # Replace the obsolete answer with a normal, retryable
+                    # handoff notice instead of silently switching control.
+                    with self.db.connect() as con:
+                        con.lock_writes()
+                        con.execute('UPDATE requests SET random_id=?,send_attempts=0,error=NULL WHERE id=?',
+                                    (message_random_id(con),request['id']))
+                    self.prepare(request,'handoff',self.db.setting('handoff_text'),reason='state_changed_before_send')
                 transport.mark_human(request["peer_id"])
                 return True
         try:
@@ -388,7 +496,7 @@ class Engine:
         except Exception:
             attempts = request["send_attempts"]+1
             self.db.execute("UPDATE requests SET status=?,send_attempts=?,error='Ошибка отправки VK',updated_at=? WHERE id=?",("failed" if attempts>=3 else "ready",attempts,time.time(),request["id"]))
-            if attempts >= 3 and not request['outcome'].startswith('feedback'):
+            if attempts >= 3 and not request['outcome'].startswith('feedback') and request['outcome']!='staff_timeout':
                 self.db.handoff(request,"delivery_failed")
                 transport.mark_human(request["peer_id"])
         else:

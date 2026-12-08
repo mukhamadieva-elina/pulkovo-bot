@@ -1,0 +1,56 @@
+[
+  {
+    "title": "-Утерянный/задержанный/поврежденный багаж \n- Пропало содержимое багажа",
+    "old_sha256": "9a8cada0b30c3860be6290b3f273246810fd0d5cb37e946bfb8a99e405fdad73",
+    "answer": "Если багаж не прибыл, обратитесь в отдел розыска багажа в зале выдачи багажа. Если багаж поврежден или из него пропали вещи, обратитесь к сотруднику в зоне выдачи багажа или представителю авиакомпании, чтобы зафиксировать случившееся. Если Вы уже покинули аэропорт, свяжитесь с авиакомпанией. Подробнее: https://pulkovoairport.ru/passengers/baggage/find/",
+    "sources": [
+      "https://pulkovoairport.ru/passengers/faq/",
+      "https://zpp.rospotrebnadzor.ru/news/federal/511282"
+    ],
+    "reviewed_on": "2026-12-08",
+    "note": "Verified source guidance; visa answers replace outdated claims with referral, no entry eligibility asserted."
+  },
+  {
+    "title": "Потерялись вещи. Куда обратиться?",
+    "old_sha256": "fc9756fdda073121b6bfc192ce853423c152c06e4212f7cde645044c9f95c244",
+    "answer": "Если Вы забыли вещь в терминале, на привокзальной площади или парковке, обратитесь в стол находок: офис 1229 в общедоступной зоне на первом этаже терминала. Информацию о найденных вещах можно уточнить по почте found@pulkovo-airport.com. Подробнее: https://pulkovoairport.ru/passengers/services/lost_and_found/",
+    "sources": [
+      "https://pulkovoairport.ru/passengers/services/lost_and_found/",
+      "https://pulkovoairport.ru/passengers/baggage/find/"
+    ],
+    "reviewed_on": "2026-12-08",
+    "note": "Verified source guidance; visa answers replace outdated claims with referral, no entry eligibility asserted."
+  },
+  {
+    "title": "Я гражданин ЕС. Пустят ли меня в РФ?",
+    "old_sha256": "f395c485efb6b606a3e0f18fb6c16e7b0f85f0659b982621e8318d9775d87028",
+    "answer": "Актуальные условия въезда зависят от гражданства, документов и цели поездки. Уточните требования в консульстве или на официальных ресурсах государственных органов. Аэропорт не может подтвердить возможность въезда конкретного пассажира.",
+    "sources": [],
+    "reviewed_on": "2026-12-08",
+    "note": "Verified source guidance; visa answers replace outdated claims with referral, no entry eligibility asserted."
+  },
+  {
+    "title": "Я гражданин СНГ. Пустят ли в РФ?",
+    "old_sha256": "840602eae7a61c0c156258c5817550d5a8e8ffe9ca2bc7a6ba9dde0061aa26c3",
+    "answer": "Актуальные условия въезда зависят от гражданства, документов и цели поездки. Уточните требования в консульстве или на официальных ресурсах государственных органов. Аэропорт не может подтвердить возможность въезда конкретного пассажира.",
+    "sources": [],
+    "reviewed_on": "2026-12-08",
+    "note": "Verified source guidance; visa answers replace outdated claims with referral, no entry eligibility asserted."
+  },
+  {
+    "title": "Коммерческая съемка",
+    "old_sha256": "a215df203940b93075ecb6cb7e15f66c83005ec0ecd523d21acb0a397594bc30",
+    "answer": "здравствуйте! Фотосессия в аэропорту – коммерческая услуга. По вопросам её организации пишите, пожалуйста, в пресс-службу: {link_34f384490860}",
+    "sources": [],
+    "reviewed_on": "2026-12-08",
+    "note": "Verified source guidance; visa answers replace outdated claims with referral, no entry eligibility asserted."
+  },
+  {
+    "title": "Как оформить заказ?",
+    "old_sha256": "a1a2246451899c82332eb167f3ca006b7413f527d9faacb413958071a974c038",
+    "answer": "добрый день! Вам нужно выбрать «Посмотреть товар» и затем нажать на кнопку «Магазин». Далее вы сможете оформить заказ!",
+    "sources": [],
+    "reviewed_on": "2026-12-08",
+    "note": "Verified source guidance; visa answers replace outdated claims with referral, no entry eligibility asserted."
+  }
+]

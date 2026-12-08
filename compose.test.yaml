@@ -1,0 +1,18 @@
+# Disposable test database. No application services, secrets or production volumes.
+name: pulkovo-tests
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: pulkovo_test
+      POSTGRES_USER: pulkovo_test
+      POSTGRES_PASSWORD: test-only-password
+    ports:
+      - '127.0.0.1:${POSTGRES_TEST_PORT:-55433}:5432'
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U pulkovo_test -d pulkovo_test']
+      interval: 2s
+      timeout: 3s
+      retries: 20

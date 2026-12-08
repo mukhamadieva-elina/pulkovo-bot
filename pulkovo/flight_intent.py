@@ -4,6 +4,7 @@ import re
 import time
 from datetime import datetime
 
+from .passenger_intents import disruption_advice
 from .flight_cities import city_forms, city_key
 from .flights import MOSCOW, NUMBER, OTHER_INTENT, normalize_number, parse_query, requested_date
 
@@ -12,7 +13,7 @@ def flight_input(text, previous=None, *, now=None):
     """Return (local query, needs semantic interpretation)."""
     text=text.casefold().replace('ё','е').strip()
     now=time.time() if now is None else now
-    if OTHER_INTENT.search(text):
+    if OTHER_INTENT.search(text) or disruption_advice(text):
         return None, False
     day, rest, invalid=requested_date(text,datetime.fromtimestamp(now,MOSCOW).date())
     numbers=list(NUMBER.finditer(text))
@@ -26,7 +27,7 @@ def flight_input(text, previous=None, *, now=None):
         return parse_query(text,previous,now=now),False
     candidate=parse_query(text,previous,now=now)
     relevant=bool(previous or candidate is not None or numbers or
-                  re.search(r'рейс|табло|вылет|прилет|улет|лететь|самолет|расписание',text))
+                  re.search(r'рейс|табло|вылет|прилет|улет|лететь|самолет|расписание|задерж|отмен',text))
     return None,relevant
 
 

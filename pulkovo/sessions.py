@@ -7,6 +7,7 @@ CLOSURE_LABELS = {
     'rating': 'После оценки',
     'inactivity': 'По неактивности',
     'manual': 'Завершена сотрудником',
+    'staff_timeout': 'Сотрудник не ответил за 24 часа',
 }
 
 
@@ -24,7 +25,7 @@ def expire_idle(con, now, peer_id=None):
     peers = con.execute("""SELECT s.peer_id FROM dialogue_sessions s
         JOIN conversations c ON c.peer_id=s.peer_id
         WHERE s.closed_at IS NULL AND s.last_activity_at<=? AND c.human_mode=0
-        AND c.bot_paused_until<=? AND (? IS NULL OR s.peer_id=?)
+        AND c.bot_paused_until<=? AND (CAST(? AS BIGINT) IS NULL OR s.peer_id=?)
         AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.peer_id=s.peer_id AND t.status IN ('open','waiting_user'))
         AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.peer_id=s.peer_id AND r.status IN ('pending','processing','ready','sending'))
         AND NOT EXISTS (SELECT 1 FROM operator_outbox o WHERE o.peer_id=s.peer_id AND o.status IN ('pending','sending','failed'))""",
@@ -37,14 +38,14 @@ def expire_idle(con, now, peer_id=None):
 
 
 def ensure_session(con, peer_id, now):
-    con.execute('INSERT OR IGNORE INTO dialogue_sessions(peer_id,started_at,last_activity_at) VALUES (?,?,?)', (peer_id, now, now))
+    con.execute('INSERT INTO dialogue_sessions(peer_id,started_at,last_activity_at) VALUES (?,?,?) ON CONFLICT DO NOTHING', (peer_id, now, now))
     row = con.execute('SELECT id FROM dialogue_sessions WHERE peer_id=? AND closed_at IS NULL', (peer_id,)).fetchone()
-    con.execute('UPDATE dialogue_sessions SET last_activity_at=max(last_activity_at,?) WHERE id=?', (now, row['id']))
+    con.execute('UPDATE dialogue_sessions SET last_activity_at=greatest(last_activity_at,?) WHERE id=?', (now, row['id']))
     return row['id']
 
 
 def record_delivery(con, request_id, now):
-    con.execute("""UPDATE dialogue_sessions SET last_activity_at=max(last_activity_at,?)
+    con.execute("""UPDATE dialogue_sessions SET last_activity_at=greatest(last_activity_at,?)
         WHERE id=(SELECT session_id FROM requests WHERE id=?) AND closed_at IS NULL""", (now, request_id))
 
 
@@ -57,7 +58,7 @@ def close_after_rating(con, survey, now):
         return
     # A late vote for an earlier answer must not close newer work, even in the same session.
     newer = con.execute("""SELECT 1 FROM requests WHERE peer_id=? AND id>?
-        AND coalesce(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.action'),'')!='feedback'
+        AND coalesce(json_action(payload),'') NOT IN ('feedback','feedback_open')
         AND NOT (coalesce(outcome,'') IN ('thanks','farewell') AND status='sent') LIMIT 1""",
         (survey['peer_id'], survey['activity_request_id'])).fetchone()
     if newer or con.execute("SELECT 1 FROM operator_outbox WHERE peer_id=? AND status IN ('pending','sending','failed')", (survey['peer_id'],)).fetchone():
@@ -68,5 +69,5 @@ def close_after_rating(con, survey, now):
 
 def expire_sessions(db, *, now=None):
     with db.connect() as con:
-        con.execute('BEGIN IMMEDIATE')
+        con.lock_writes()
         return expire_idle(con, time.time() if now is None else now)

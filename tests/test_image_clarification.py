@@ -1,3 +1,4 @@
+from db_support import database_url
 import json
 import tempfile
 import unittest
@@ -14,8 +15,8 @@ class ImageClarificationTests(unittest.TestCase):
     def setUp(self):
         folder=tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.db=Database(Path(folder.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,group_id=123,external_user_data=True)
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(folder.name),group_id=123,external_user_data=True)
         self.db.set_settings({'consent_version':'v1','consent_ready':'true'})
         self.db.conversation(11)
         self.db.record_consent(11,11,'accepted','consent')
@@ -125,13 +126,15 @@ class ImageClarificationTests(unittest.TestCase):
         self.process('Где можно посидеть?')
         self.ai.describe_image.assert_not_called()
 
-    def test_photo_can_answer_existing_clarification(self):
+    def test_bare_photo_still_asks_for_question_after_existing_clarification(self):
         self.ai.route.return_value=self.ai.clarify_photo.return_value
         self.process('Где места ожидания?')
         self.engine.deliver(self.transport)
         self.ai.route.return_value=dict(action='answer',card_id=self.card,kind='question',tone='neutral')
         row=self.process(attachments=self.photo)
-        self.assertEqual(row['outcome'],'answer')
+        self.assertEqual(row['outcome'],'clarify')
+        self.assertEqual(row['reason'],'awaiting_photo_question')
+        self.ai.describe_image.assert_not_called()
         self.ai.clarify_photo.assert_not_called()
 
     def test_clear_caption_can_receive_published_answer(self):
@@ -148,12 +151,12 @@ class ImageClarificationTests(unittest.TestCase):
         self.assertEqual(row['completion_tokens'],26)
         self.assertFalse(self.db.conversation(11)['human_mode'])
 
-    def test_explicit_complaint_and_operator_request_still_go_to_staff(self):
+    def test_staff_and_off_topic_decisions_keep_distinct_outcomes(self):
         for reason,kind in (('complaint','complaint'),('operator_request','question'),('unsafe','other'),('out_of_scope','other')):
             with self.subTest(reason=reason):
                 self.ai.route.return_value=dict(action='handoff',card_id=None,kind=kind,tone='neutral',handoff_reason=reason)
                 row=self.process('Явная причина обращения',self.photo)
-                self.assertEqual(row['outcome'],'handoff')
+                self.assertEqual(row['outcome'],'off_topic' if reason=='out_of_scope' else 'handoff')
                 self.ai.clarify_photo.assert_not_called()
                 self.engine.deliver(self.transport)
                 self.db.resume(11)

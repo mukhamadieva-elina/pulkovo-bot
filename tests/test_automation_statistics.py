@@ -1,3 +1,4 @@
+from db_support import database_url
 import json
 import tempfile
 import time
@@ -13,8 +14,8 @@ from web_client import authenticated_client
 class AutomationStatisticsTests(unittest.TestCase):
     def setUp(self):
         folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup)
-        self.db=Database(Path(folder.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,admin_password='test',secret_key='test')
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(folder.name),admin_password='test',secret_key='test')
         self.serial=0
 
     def message(self, outcome='answer', status='sent', *, at=100, human=False, reason='', payload=None, peer=None):

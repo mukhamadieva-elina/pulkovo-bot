@@ -1,3 +1,4 @@
+from db_support import database_url
 import json
 import tempfile
 import unittest
@@ -9,16 +10,14 @@ from pulkovo.config import Config
 from pulkovo.db import Database
 from pulkovo.dialogue_rules import is_thanks
 from pulkovo.engine import Engine
-from pulkovo.web import create_app
-from fastapi.testclient import TestClient
 from web_client import authenticated_client
 
 
 class ThanksTests(unittest.TestCase):
     def setUp(self):
         folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup)
-        self.db=Database(Path(folder.name)/'test.sqlite3')
-        self.cfg=Config(self.db.path,group_id=123,external_user_data=True,admin_password='test',secret_key='test')
+        self.db=Database(database_url(self))
+        self.cfg=Config(self.db.dsn,data_directory=Path(folder.name),group_id=123,external_user_data=True,admin_password='test',secret_key='test')
         self.db.set_settings({'consent_version':'v1','consent_ready':'true'})
         self.db.conversation(11)
         self.db.record_consent(11,11,'accepted','consent')
