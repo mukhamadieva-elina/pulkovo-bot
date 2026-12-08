@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import time
-from .feedback import cancel_pending, message_random_id, star_rating, survey_options
+from .feedback import cancel_pending, message_random_id, star_rating, survey_options, display_reply, CONFIRMATION_CHOICES
 from .sessions import ensure_session, CLOSURE_LABELS
 
 
@@ -16,6 +16,8 @@ def control_label(payload):
     if not isinstance(data,dict) or not isinstance(data.get('action'),str):
         return ''
     if data['action']=='feedback_open':
+        if data.get('choice') in CONFIRMATION_CHOICES:
+            return 'Ответ на «Удалось помочь?»: '+CONFIRMATION_CHOICES[data['choice']]
         return 'Оценить помощь'
     if data['action']=='feedback':
         stars=star_rating(data.get('rating'))
@@ -171,7 +173,7 @@ class OperatorInbox:
             if row['input_type']!='service':
                 result.append(dict(id=f"request-{row['id']}",author='Пассажир',kind='user',text=row['text'] or action or ('' if attachments else 'Текст не сохранён'),control=bool(action and not row['text']),attachments=attachments,created_at=row['vk_date'] or row['created_at'],status='',cmid=row['vk_cmid']))
             if row['reply'] and row['status']=='sent' and row['updated_at']<=end:
-                result.append(dict(id=f"bot-{row['id']}",author='Бот',kind='bot',text=row['reply'],attachments=[],created_at=row['updated_at'],status='sent',cmid=0))
+                result.append(dict(id=f"bot-{row['id']}",author='Бот',kind='bot',text=display_reply(row['reply'],row['keyboard']),attachments=[],created_at=row['updated_at'],status='sent',cmid=0))
         for row in self.db.all('SELECT * FROM staff_replies WHERE peer_id=?'+bounds+' ORDER BY created_at DESC LIMIT 100',params):
             attachments=json.loads(row['attachments'])
             result.append(dict(id=f"staff-{row['id']}",author=row['staff_name'] or 'Сотрудник в VK',kind='staff',text=row['text'] or ('' if attachments else 'Ответ сотрудника — содержание доступно в VK'),attachments=attachments,created_at=row['created_at'],status='sent',cmid=row['vk_cmid']))

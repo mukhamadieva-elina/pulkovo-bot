@@ -54,7 +54,16 @@ LABELS['general_guidance']='Общая информация: точного от
 LABELS['courtesy']='Напоминание о вежливости'
 LABELS['staff_timeout']='Сотрудник не ответил за 24 часа'
 LABELS['feedback_open']='Запрос оценки'
+LABELS['feedback_prompt']='Проверка, удалось ли помочь'
 LABELS['feedback_unavailable']='Опрос уже завершен или неактуален'
+LABELS['emergency_guidance']='Инструкция: обратиться к сотруднику аэропорта'
+LABELS.update({
+    'feedback_confirmation_yes':'Пассажиру удалось помочь',
+    'feedback_confirmation_no':'Пассажиру нужна дополнительная помощь',
+    'feedback_confirmation_more':'У пассажира есть еще вопрос',
+    'feedback_confirmation_duplicate':'Ответ уже сохранен',
+    'feedback_confirmation_unavailable':'Кнопка относится к предыдущему ответу',
+})
 LABELS['processing_unavailable']='Не удалось обработать вопрос'
 LABELS['ai_temporarily_unavailable']='Временный сбой ИИ, диалог остается у бота'
 LABELS.update({'feedback':'Оценка помощи бота','feedback_duplicate':'Оценка уже сохранена','feedback_invalid':'Недействительная оценка'})
@@ -636,6 +645,9 @@ def create_app(config, database=None):
                 selected=searcher(db.setting('search_strategy'),db).select(text,candidates,int(db.setting("search_limit")))
                 if request.state.form.get("action")=="ai":
                     urgent=emergency(text)
+                    if urgent=='emergency_child':
+                        decision=dict(action='emergency_guidance',reply=emergency_reply(urgent),reason=LABELS[urgent])
+                        return render(request,'preview.html',title='Проверка ответа',text=text,decision=decision,answer_card=None)
                     if urgent or wants_staff(text) or text.strip().casefold() in ('/оператор','оператор','сотрудник'):
                         decision=dict(action='handoff',reply=emergency_reply(urgent) if urgent else db.setting('handoff_text'),reason=urgent or 'user_requested_operator')
                         return render(request,'preview.html',title='Проверка ответа',text=text,decision=decision,answer_card=None)

@@ -58,7 +58,7 @@ class FeedbackRecoveryTests(FeedbackFixture):
                self.click(cmid=0,id=0)]
         self.assertEqual(self.recover(cases),0)
         self.assertIsNone(self.survey()['rating_stars'])
-        self.assertEqual(self.db.one('SELECT count(*) n FROM requests')["n"],2)
+        self.assertEqual(self.db.one("SELECT count(*) n FROM requests WHERE input_type!='service'")["n"],2)
 
     def test_failure_is_retried_with_rate_limit(self):
         self.api.messages.getHistory.side_effect=RuntimeError('offline')

@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 from pulkovo.config import Config
 from pulkovo.db import Database
 from pulkovo.engine import Engine
-from pulkovo.feedback import Feedback, COOLDOWN, QUESTION, survey_keyboard
+from pulkovo.feedback import Feedback, COOLDOWN, AUTO_INVITE_INTERVAL, QUESTION, survey_keyboard
+from pulkovo.sessions import close_session
 from pulkovo.operator import OperatorInbox, control_label
 from pulkovo.statistics import MOSCOW, automation_summary, feedback_report
 from pulkovo.web import create_app
@@ -43,7 +44,7 @@ class FeedbackFixture(unittest.TestCase):
         self.serial = 0
 
     def history(self, **kwargs):
-        rows = self.db.all('SELECT * FROM requests WHERE peer_id=11 ORDER BY id DESC LIMIT 30')
+        rows = self.db.all("SELECT * FROM requests WHERE peer_id=11 AND input_type!='service' ORDER BY id DESC LIMIT 30")
         return {'items': [dict(peer_id=11, from_id=11, conversation_message_id=r['vk_cmid'], date=int(r['vk_date'])) for r in rows]}
 
     def receive(self, text='Где парковка?', payload=None):
@@ -51,6 +52,8 @@ class FeedbackFixture(unittest.TestCase):
         return self.engine.receive(11, 11, f'event-{self.serial}', text, payload=payload, vk_cmid=self.serial*2-1, vk_date=int(self.now))
 
     def message(self, text='Где парковка?', *, outcome='answer', payload=None, deliver=True):
+        if payload and self.db.one("SELECT 1 FROM requests WHERE outcome='feedback_prompt' AND status='ready'"):
+            self.engine.deliver(self.transport)
         self.ai.route.return_value = dict(action=outcome, card_id=self.card if outcome=='answer' else None,
                                          kind='question', tone='neutral', question='Что вас интересует?')
         ident = self.receive(text, payload)
@@ -173,14 +176,64 @@ class FeedbackDeliveryTests(FeedbackFixture):
         self.assertFalse(self.service.deliver(self.transport, self.engine))
         self.assertEqual(self.survey()['reason'], 'dialogue_changed')
 
-    def test_once_per_24_hours_even_after_more_answers(self):
+    def test_one_invitation_per_session_even_after_interval(self):
         first = self.send_survey()
         self.now += 1; self.message(); self.message('Спасибо'); self.now += 1
         self.assertFalse(self.service.deliver(self.transport, self.engine))
         self.assertEqual(self.db.one('SELECT count(*) n FROM feedback_surveys')["n"],1)
         self.now = first['sent_at']+COOLDOWN
+        # Keep this consultation active so expiry does not start another one.
+        self.db.execute('UPDATE dialogue_sessions SET last_activity_at=? WHERE closed_at IS NULL',(self.now,))
         self.message(); self.message('Спасибо'); self.now += 1
-        self.assertTrue(self.service.deliver(self.transport, self.engine))
+        self.assertFalse(self.service.deliver(self.transport, self.engine))
+        self.assertEqual(self.db.one('SELECT count(*) n FROM feedback_surveys')['n'],1)
+
+    def test_new_session_can_be_rated_manually_inside_auto_cooldown(self):
+        first=self.send_survey()
+        self.message('5 ⭐',payload=self.payload(first))
+        self.now+=10
+        answer=self.message('Еще вопрос о парковке')
+        self.assertIn('feedback_open',answer['feedback_keyboard'])
+        second=self.survey()
+        self.assertNotEqual(first['id'],second['id'])
+        self.message('Поняла, спасибо')
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
+        self.assertEqual(self.survey()['status'],'pending')
+        self.assertEqual(self.survey()['reason'],'auto_invite_cooldown')
+        self.message('Оценить помощь',payload={'action':'feedback_open','token':second['token']})
+        self.assertTrue(self.service.deliver(self.transport,self.engine))
+        self.message('4 ⭐',payload=self.payload(second,4))
+        self.assertEqual(self.survey()['rating_stars'],4)
+        self.assertEqual(self.db.one("SELECT count(*) n FROM dialogue_sessions WHERE closure_reason='rating'")['n'],2)
+
+    def test_suppressed_auto_invitation_never_becomes_delayed_reminder(self):
+        first=self.send_survey()
+        self.message('5 ⭐',payload=self.payload(first))
+        self.now+=10
+        self.message(); self.message('Спасибо')
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
+        self.now+=AUTO_INVITE_INTERVAL
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
+        self.message('До свидания')
+        self.assertTrue(self.service.deliver(self.transport,self.engine))
+
+    def test_manual_request_is_disarmed_by_new_question(self):
+        first=self.send_survey()
+        self.message('5 ⭐',payload=self.payload(first))
+        self.now+=10
+        self.message()
+        self.message('Оценить помощь',payload={'action':'feedback_open','token':self.survey()['token']})
+        self.message('Еще вопрос')
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
+        self.message('Спасибо')
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
+
+    def test_staff_participation_blocks_invitation_even_after_manual_open(self):
+        self.message()
+        survey=self.survey()
+        self.message('/оператор')
+        self.assertFalse(self.service.open(11,survey['token']))
+        self.assertFalse(self.service.deliver(self.transport,self.engine))
 
     def test_stale_invitation_after_downtime_is_not_sent(self):
         self.message(); self.message('Спасибо'); self.now += COOLDOWN
@@ -431,9 +484,10 @@ class FeedbackVoteTests(FeedbackFixture):
 
 class FeedbackStatisticsTests(FeedbackFixture):
     def add_survey(self, sent_at, rating=None, *, legacy=False):
-        # Report fixtures intentionally contain multiple invitations per day.
-        with patch('pulkovo.feedback.COOLDOWN',0):
-            self.message()
+        # Each report fixture represents a separate consultation.
+        with self.db.connect() as con:
+            close_session(con,11,'manual',self.now)
+        self.message()
         survey = self.survey()
         legacy = legacy or rating in ('good', 'bad')
         self.db.execute("UPDATE feedback_surveys SET status='sent',sent_at=?,rating=?,rating_stars=?,rating_scale=?,rated_at=? WHERE id=?",

@@ -88,7 +88,7 @@ class ReplyLinkEngineTests(FeedbackFixture):
         self.assertNotIn('https://airport.example/new',self.transport.send.call_args.args[1])
 
     def test_model_clarification_and_plain_answers_do_not_get_extra_actions(self):
-        self.assertEqual([a['label'] for a in actions(self.message())],['Оценить помощь'])
+        self.assertEqual(actions(self.message()),[])
         self.ai.route.return_value={'action':'clarify','card_id':None,'kind':'question','tone':'neutral',
             'question':'Уточните вопрос https://untrusted.example/'}
         ident=self.receive('Неясный вопрос')

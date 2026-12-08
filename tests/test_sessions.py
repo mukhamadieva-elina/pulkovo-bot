@@ -10,6 +10,28 @@ class SessionTests(FeedbackFixture):
     def latest(self):
         return self.db.one('SELECT * FROM dialogue_sessions ORDER BY id DESC LIMIT 1')
 
+    def test_polite_followups_after_rating_do_not_open_session(self):
+        survey=self.send_survey()
+        self.message('5 ⭐',payload=self.payload(survey))
+        closed=self.latest()
+        for text in ('Спасибо','До свидания','Пока'):
+            self.now+=1
+            row=self.message(text)
+            self.assertEqual(row['session_id'],closed['id'])
+            self.assertEqual(self.latest(),closed)
+        self.assertEqual(self.db.one('SELECT count(*) n FROM dialogue_sessions')['n'],1)
+        question=self.message('Где парковка?')
+        self.assertNotEqual(question['session_id'],closed['id'])
+        self.assertIsNone(self.latest()['closed_at'])
+
+    def test_farewell_in_new_active_session_keeps_new_session(self):
+        survey=self.send_survey()
+        self.message('5 ⭐',payload=self.payload(survey))
+        new=self.message('Новый вопрос')
+        farewell=self.message('До свидания')
+        self.assertEqual(farewell['session_id'],new['session_id'])
+        self.assertIsNone(self.latest()['closed_at'])
+
     def test_rating_closes_and_new_question_starts_fresh_context(self):
         original=self.message()
         self.message('Спасибо')

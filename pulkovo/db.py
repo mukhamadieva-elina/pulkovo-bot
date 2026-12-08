@@ -10,7 +10,7 @@ from .feedback import cancel_pending, record_activity, message_random_id
 from .protection import admit, LIMIT_TEXT
 from .dialogue_rules import GREETING_IDLE_SECONDS, SESSION_INTRO
 from .consent import DEFAULT_CONSENT_TEXT
-from .sessions import close_session, ensure_session, expire_idle
+from .sessions import close_session, ensure_session, expire_idle, incoming_session
 
 
 DEFAULT_SETTINGS = {
@@ -204,6 +204,12 @@ class Database:
 
     def enqueue(self, peer_id, user_id, event_key, text="", attachments=None, payload="", *, vk_cmid=0, vk_date=0, is_feedback=False, protect=False):
         c = self.conversation(peer_id, user_id)
+        try:
+            control=json.loads(payload or '{}')
+            if not isinstance(control,dict):
+                control={}
+        except (TypeError,ValueError):
+            control={}
         # Переписка с сотрудником хранится для админки независимо от согласия на ИИ.
         # Передача в ИИ отдельно ограничена allowed() и human_mode.
         permitted = bool(c['human_mode']) or (c["consent_state"] == "accepted" and c["consent_version"] == self.setting("consent_version"))
@@ -212,7 +218,7 @@ class Database:
             con.lock_writes()
             if con.execute('SELECT 1 FROM requests WHERE event_key=?',(event_key,)).fetchone():
                 return None
-            limited,notice = admit(con,peer_id,json.loads(payload or '{}'),c['human_mode'],time.time()) if protect else ('',False)
+            limited,notice = admit(con,peer_id,control,c['human_mode'],time.time()) if protect else ('',False)
             if limited:
                 cancel_pending(con,peer_id,'rate_limited')
             if limited and not notice:
@@ -224,12 +230,13 @@ class Database:
                 con.execute("UPDATE requests SET status='ready',outcome='rate_limited',reason=?,reply=?,keyboard=? WHERE id=?",(limited,LIMIT_TEXT,json.dumps({'one_time':True,'buttons':[]}),cur.lastrowid))
             if cur.rowcount and not is_feedback:
                 if not limited:
-                    session_id=ensure_session(con,peer_id,time.time())
+                    closing_remark = not attachments and control.get('local_intent') in ('thanks','farewell')
+                    session_id=incoming_session(con,peer_id,time.time(),closing_remark=closing_remark)
                     con.execute('UPDATE requests SET session_id=? WHERE id=?',(session_id,cur.lastrowid))
                 con.execute("UPDATE tickets SET status='open',staff_wait_started_at=? WHERE peer_id=? AND status='waiting_user'", (time.time(),peer_id))
                 record_activity(con,peer_id,cur.lastrowid,time.time())
             elif cur.rowcount and is_feedback:
-                token=json.loads(payload or '{}').get('token','')
+                token=control.get('token','')
                 con.execute('UPDATE requests SET session_id=(SELECT r.session_id FROM feedback_surveys f JOIN requests r ON r.id=f.request_id WHERE f.peer_id=? AND f.token=?) WHERE id=?',(peer_id,token,cur.lastrowid))
             return cur.lastrowid
 

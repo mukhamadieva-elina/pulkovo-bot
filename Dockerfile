@@ -8,6 +8,11 @@ RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home a
 COPY requirements.lock ./
 RUN --mount=type=bind,source=deploy/wheels,target=/wheels \
     PIP_NO_INDEX=${PIP_NO_INDEX} pip install --no-cache-dir --find-links=/wheels -r requirements.lock
+COPY deploy/ca/*.crt /usr/local/share/ca-certificates/
+# The board omits its intermediate certificate. Verify it against system roots
+# before making the missing chain available to Linux TLS clients.
+RUN openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt /usr/local/share/ca-certificates/*.crt \
+    && update-ca-certificates
 COPY --chown=app:app pulkovo ./pulkovo
 COPY --chown=app:app bot.py admin.py ./
 COPY --chown=app:app scripts/repair-reviewed-knowledge.py ./scripts/

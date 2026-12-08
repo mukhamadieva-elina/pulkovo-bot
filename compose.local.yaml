@@ -1,6 +1,17 @@
 # Optional access for bot.py/admin.py launched on the developer's computer.
 # Server deployments use compose.yaml alone and do not publish PostgreSQL.
+x-local-dns: &local-dns
+  # DNS over TCP also works when the local VPN blocks Docker's UDP queries.
+  dns: [1.1.1.1]
+  dns_opt: [use-vc]
+
 services:
+  migrate:
+    <<: *local-dns
+  admin:
+    <<: *local-dns
+  bot:
+    <<: *local-dns
   postgres:
     networks: [database, local]
     ports:

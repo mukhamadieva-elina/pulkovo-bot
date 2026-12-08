@@ -7,6 +7,8 @@
 pulkovo/**/__pycache__/
 pulkovo/**/*.pyc
 !deploy/
+!deploy/ca/
+!deploy/ca/*.crt
 !deploy/wheels/
 !deploy/wheels/**
 **/.env*

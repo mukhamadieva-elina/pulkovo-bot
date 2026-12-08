@@ -47,12 +47,12 @@ class PostgreSQLTests(unittest.TestCase):
         source=Path(__file__).resolve().parents[1]/'pulkovo/sql/001_initial.sql'
         for file in source.parent.glob('*.sql'):
             (folder/file.name).write_bytes(file.read_bytes())
-        (folder/'003_failed.sql').write_text('CREATE TABLE should_not_exist(id INTEGER); SELECT * FROM absent_table;')
+        (folder/'006_failed.sql').write_text('CREATE TABLE should_not_exist(id INTEGER); SELECT * FROM absent_table;')
         import psycopg
         with self.assertRaises(psycopg.Error):
             migrate(self.dsn,folder)
         self.assertIsNone(self.db.one("SELECT to_regclass('should_not_exist') AS name")['name'])
-        self.assertEqual(len(self.db.all('SELECT * FROM schema_migrations')),2)
+        self.assertEqual(len(self.db.all('SELECT * FROM schema_migrations')),5)
 
     def test_upgrade_preserves_existing_request_and_adds_default(self):
         from pulkovo.migrations import migrate
@@ -67,7 +67,7 @@ class PostgreSQLTests(unittest.TestCase):
             con.execute('INSERT INTO conversations(peer_id,user_id,updated_at) VALUES (11,11,100)')
             con.execute("""INSERT INTO requests(event_key,peer_id,user_id,input_type,text,random_id,created_at,updated_at)
                 VALUES ('preserved',11,11,'text','Вопрос пассажира',123,100,100)""")
-        self.assertEqual(migrate(dsn), ['002_answer_cards'])
+        self.assertEqual(migrate(dsn), ['002_answer_cards','003_feedback_sessions','004_feedback_confirmation','005_separate_feedback_prompt'])
         db = Database(dsn)
         row = db.one("SELECT event_key,text,answer_cards FROM requests")
         self.assertEqual(row, {'event_key': 'preserved', 'text': 'Вопрос пассажира', 'answer_cards': '[]'})

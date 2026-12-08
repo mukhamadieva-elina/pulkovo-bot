@@ -120,11 +120,50 @@ class PassengerRegressions(FeedbackFixture):
         self.db.record_consent(11,11,'revoked','revoke')
         row=self.message('В терминале потерялся мой маленький ребенок, помогите срочно')
         self.assertEqual(row['reason'],'emergency_child');self.assertIn('Не ждите ответа в чате',row['reply'])
+        self.assertEqual(row['outcome'],'emergency_guidance')
+        self.assertEqual(row['status'],'sent')
+        self.assertNotIn('поддержк',row['reply'])
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+        self.assertFalse(self.db.conversation(11)['human_mode'])
+        self.ai.route.assert_not_called()
+        self.message('/оператор')
         ticket=self.db.one('SELECT * FROM tickets WHERE peer_id=11')
-        self.assertEqual(ticket['auto_close_paused'],1);self.ai.route.assert_not_called()
         row=self.message('Ребенок пропал, помогите')
         self.assertEqual(row['reason'],'emergency_child')
+        self.assertEqual(row['status'],'sent')
+        self.assertTrue(self.db.conversation(11)['human_mode'])
         self.assertEqual(len(self.db.all('SELECT * FROM tickets')),1)
+        self.assertEqual(self.db.one('SELECT * FROM tickets WHERE peer_id=11')['id'],ticket['id'])
+
+    def test_child_guidance_leaves_bot_available_without_rating(self):
+        row=self.message('Потеряла ребенка в аэропорту')
+        self.assertEqual(row['reply'],'Сразу обратитесь к ближайшему сотруднику аэропорта или на стойку информации '
+                         'и сообщите, что потерялся ребенок. Не ждите ответа в чате.')
+        self.assertEqual(row['outcome'],'emergency_guidance')
+        self.assertFalse(json.loads(row['keyboard'])['buttons'])
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+        self.assertIsNone(self.survey())
+        self.transport.mark_human.assert_not_called()
+        self.ai.route.assert_not_called()
+        self.assertEqual(self.message('Где парковка?')['outcome'],'answer')
+
+    def test_child_guidance_delivery_failure_does_not_create_operator_queue(self):
+        row=self.message('Потеряла ребенка',deliver=False)
+        self.transport.send.side_effect=RuntimeError('VK unavailable')
+        for _ in range(3):
+            self.engine.deliver(self.transport)
+            self.now+=11
+        self.assertEqual(self.db.one('SELECT status FROM requests WHERE id=?',(row['id'],))['status'],'failed')
+        self.assertFalse(self.db.conversation(11)['human_mode'])
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+
+    def test_child_guidance_in_preview_matches_live_reply(self):
+        client=authenticated_client(self.cfg,self.db);self.addCleanup(client.close)
+        with patch('pulkovo.web.GigaChat') as ai:
+            response=client.post('/preview',data={'csrf':'test','action':'ai','text':'Потеряла ребенка в аэропорту'})
+        self.assertIn('и сообщите, что потерялся ребенок',response.text)
+        self.assertNotIn('Обращение отмечено как срочное и передано',response.text)
+        ai.assert_not_called()
 
     def test_emergency_false_positives(self):
         for text in ('Где пожарный выход?','Как пройти с ребенком?','Ребенок не потерялся'):

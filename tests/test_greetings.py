@@ -64,6 +64,15 @@ class GreetingTests(unittest.TestCase):
         self.assertEqual(self.db.all('SELECT * FROM feedback_surveys'), [])
         self.assertEqual(automation_summary(self.db, 0, 10**12)['total'], 0)
 
+    def test_understood_thanks_is_local_but_a_followup_question_is_not(self):
+        for text in ('Поняла, спасибо', 'Понял, спасибо!', 'Поняла'):
+            self.assertTrue(is_thanks(text))
+        for text in ('Не поняла', 'Поняла, спасибо, а где парковка?', 'Понял. Но что делать дальше?'):
+            self.assertFalse(is_thanks(text))
+        row=self.process('Поняла, спасибо')
+        self.assertEqual(row['outcome'],'thanks')
+        self.assertEqual(self.ai.mock_calls,[])
+
     def test_new_user_still_sees_consent_first(self):
         self.db.record_consent(11, 11, 'revoked', 'revoke')
         row = self.process()

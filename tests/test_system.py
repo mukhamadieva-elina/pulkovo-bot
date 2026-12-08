@@ -86,7 +86,8 @@ class SystemTests(unittest.TestCase):
     def test_migrations_idempotent(self):
         self.card()
         Database(self.dsn)
-        self.assertEqual(len(self.db.all("SELECT * FROM schema_migrations")),2)
+        expected={path.stem for path in (Path(__file__).resolve().parents[1]/'pulkovo/sql').glob('[0-9][0-9][0-9]_*.sql')}
+        self.assertEqual({row['version'] for row in self.db.all('SELECT * FROM schema_migrations')},expected)
         self.assertEqual(len(self.db.cards()),1)
 
 
@@ -629,8 +630,8 @@ class SystemTests(unittest.TestCase):
         self.accept()
         self.card()
         row=self.message()
-        self.assertTrue(json.loads(row['keyboard'])['inline'])
-        self.assertEqual(json.loads(row['keyboard'])['buttons'][0][0]['action']['label'],'Оценить помощь')
+        self.assertEqual(json.loads(row['keyboard'])['buttons'],[])
+        self.assertEqual([[b['action']['label'] for b in group] for group in json.loads(row['feedback_keyboard'])['buttons']],[['Да','Нет'],['Есть еще вопрос']])
         self.engine.deliver(Transport())
         self.assertEqual(self.message('/оператор')['outcome'],'handoff')
 

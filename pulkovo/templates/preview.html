@@ -9,7 +9,7 @@
 {% elif decision.source=='flight_board' %}<blockquote>{{decision.reply}}</blockquote>
 {% elif decision.action=='clarify' %}<blockquote>{{decision.question}}</blockquote>
 {% elif decision.action=='acknowledge' %}<blockquote>{{decision.reply or "Рад, что смог помочь! 🙂 Хорошего дня ✈️"}}</blockquote>
-{% elif decision.action in ('greeting','farewell','courtesy') %}<blockquote>{{decision.reply}}</blockquote>
+{% elif decision.action in ('greeting','farewell','courtesy','emergency_guidance') %}<blockquote>{{decision.reply}}</blockquote>
 {% else %}{% if decision.reply %}<blockquote>{{decision.reply}}</blockquote>{% endif %}<p>Обращение появится в очереди сотрудника. Бот приостановит автоматические ответы в этом диалоге.</p>{% endif %}
 {% if decision.topic %}<p class="muted">Тема: {{decision.topic|topic_label}}</p>{% endif %}
 {% if decision.reason %}<p class="small muted">{{decision.reason}}</p>{% endif %}</section>{% endif %}

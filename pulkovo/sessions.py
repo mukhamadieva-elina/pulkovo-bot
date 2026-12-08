@@ -18,6 +18,7 @@ def close_session(con, peer_id, reason, now):
         con.execute('UPDATE conversations SET clarification_count=0 WHERE peer_id=?', (peer_id,))
         con.execute("""UPDATE feedback_surveys SET status='cancelled',reason='session_closed',updated_at=?
             WHERE peer_id=? AND status IN ('pending','sending')""", (now, peer_id))
+        con.execute("UPDATE requests SET status='cancelled',reason='session_closed' WHERE peer_id=? AND outcome='feedback_prompt' AND status IN ('ready','sending')",(peer_id,))
     return changed
 
 
@@ -27,7 +28,7 @@ def expire_idle(con, now, peer_id=None):
         WHERE s.closed_at IS NULL AND s.last_activity_at<=? AND c.human_mode=0
         AND c.bot_paused_until<=? AND (CAST(? AS BIGINT) IS NULL OR s.peer_id=?)
         AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.peer_id=s.peer_id AND t.status IN ('open','waiting_user'))
-        AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.peer_id=s.peer_id AND r.status IN ('pending','processing','ready','sending'))
+        AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.peer_id=s.peer_id AND r.status IN ('pending','processing','ready','sending') AND coalesce(r.outcome,'')!='feedback_prompt')
         AND NOT EXISTS (SELECT 1 FROM operator_outbox o WHERE o.peer_id=s.peer_id AND o.status IN ('pending','sending','failed'))""",
         (now-IDLE_SECONDS, now, peer_id, peer_id)).fetchall()
     for row in peers:
@@ -42,6 +43,15 @@ def ensure_session(con, peer_id, now):
     row = con.execute('SELECT id FROM dialogue_sessions WHERE peer_id=? AND closed_at IS NULL', (peer_id,)).fetchone()
     con.execute('UPDATE dialogue_sessions SET last_activity_at=greatest(last_activity_at,?) WHERE id=?', (now, row['id']))
     return row['id']
+
+
+def incoming_session(con, peer_id, now, *, closing_remark=False):
+    if closing_remark:
+        latest = con.execute('SELECT * FROM dialogue_sessions WHERE peer_id=? ORDER BY id DESC LIMIT 1',(peer_id,)).fetchone()
+        if latest and latest['closure_reason']=='rating' and now-latest['closed_at']<IDLE_SECONDS:
+            # Keep polite follow-ups in the rated consultation without reopening it.
+            return latest['id']
+    return ensure_session(con,peer_id,now)
 
 
 def record_delivery(con, request_id, now):

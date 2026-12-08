@@ -5,7 +5,7 @@ from .ai import AIError, AccessStopped, download_image
 from .consent import consent_configured, consent_message, is_typed_consent, is_typed_decline
 from .search import searcher
 from .dialogue_rules import SESSION_INTRO, GREETING_PROMPT, THANKS_TEXT, FAREWELL_TEXT, FEEDBACK_THANKS_TEXT, is_greeting, is_thanks, is_farewell, without_opening_greeting
-from .feedback import Feedback, message_random_id
+from .feedback import Feedback, message_random_id, display_reply, rating_button
 from .flights import SHARED_BOARD, answer_query, previous_query
 from .flight_intent import flight_input
 from .routing import STAFF_REASONS, handoff_reason, needs_full_catalog, selections, selected_cards, combined_reply
@@ -55,7 +55,7 @@ class Engine:
         elif control.get('action') not in ('feedback','feedback_open'):
             control={'action':control['action']}
         if control.get('action') in ('feedback','feedback_open'):
-            control={key:str(control.get(key,''))[:100] for key in ('action','token','rating')}
+            control={key:str(control.get(key,''))[:100] for key in ('action','token','rating','choice')}
         if not control and wants_staff(text):
             control={'action':'operator'}
         if not control and not attachments and is_typed_decline(text) and self.db.consent_offer(peer_id):
@@ -124,7 +124,9 @@ class Engine:
         if keys is None and reply and ((outcome=='answer' and card) or include_links):
             keys=reply_keyboard(reply,self.db.all("SELECT value,label,visibility FROM resources WHERE visibility='public'"))
         if reply and outcome=='answer':
-            keys=Feedback(self.db).offer_keyboard(request,keys)
+            feedback_keys=Feedback(self.db).offer_keyboard(request)
+        else:
+            feedback_keys=None
         if reply and outcome in ('answer','clarify','greeting','handoff','flight_info','consent_required','consent_accepted') and self.db.needs_session_intro(request):
             intro=session_intro
             if intro:
@@ -134,6 +136,7 @@ class Engine:
         self.db.execute("UPDATE requests SET status=?,outcome=?,reason=?,reply=?,intro_text=?,keyboard=?,card_id=?,card_version=?,topic=?,intent=?,tone=?,ai_generation=?,prompt_tokens=?,completion_tokens=?,updated_at=? WHERE id=?", (
             "ready" if reply else "done",outcome,reason,reply,intro,keys or self.normal_keyboard(),card["id"] if card else None,card["version"] if card else None,card["topic"] if card else decision.get("topic"),str(decision.get("intent",""))[:250],decision.get("tone"),generation,int(usage.get("prompt_tokens",0)),int(usage.get("completion_tokens",0)),time.time(),request["id"]))
         self.db.execute('UPDATE requests SET answer_cards=? WHERE id=?',(json.dumps(answer_cards or [],ensure_ascii=False),request['id']))
+        self.db.execute('UPDATE requests SET feedback_keyboard=? WHERE id=?',(feedback_keys or '',request['id']))
         self.db.refresh_ticket_topics(request['peer_id'])
         if outcome=='consent_required':
             shown=json.loads(json.loads(keys)['buttons'][0][0]['action']['payload'])['version']
@@ -160,8 +163,21 @@ class Engine:
         try:
             action = json.loads(request["payload"] or "{}").get("action")
             if action == 'feedback_open':
+                payload=json.loads(request['payload'])
+                if payload.get('choice'):
+                    result=Feedback(self.db).respond(peer,payload.get('token',''),payload['choice'])
+                    replies={
+                        'no':'Что осталось непонятным или нерешенным? Напишите, и я постараюсь помочь 🙂',
+                        'more':'Конечно 🙂 Задайте следующий вопрос.',
+                        'unavailable':Feedback(self.db).button_notice(peer,payload.get('token','')) if result=='unavailable' else '',
+                    }
+                    keys=json.dumps({'inline':True,'buttons':[[rating_button(payload['token'])]]},ensure_ascii=False) if result=='no' else None
+                    self.prepare(request,'feedback_confirmation_'+result,replies.get(result),keys=keys,
+                                 generation=self.db.conversation(peer)['generation'])
+                    return
                 opened=Feedback(self.db).open(peer,json.loads(request['payload']).get('token',''))
-                self.prepare(request,'feedback_open' if opened else 'feedback_unavailable')
+                self.prepare(request,'feedback_open' if opened else 'feedback_unavailable',
+                             None if opened else Feedback(self.db).button_notice(peer,payload.get('token','')))
                 return
             if action == 'feedback':
                 result=Feedback(self.db).vote(peer,json.loads(request['payload']))
@@ -196,6 +212,9 @@ class Engine:
                 return
             intent=json.loads(request['payload'] or '{}').get('local_intent')
             urgent=intent if intent in ('emergency_child','emergency_safety') else emergency(request['text'])
+            if urgent=='emergency_child':
+                self.prepare(request,'emergency_guidance',emergency_reply(urgent),reason=urgent)
+                return
             if urgent:
                 self.to_human(request,urgent,reply=emergency_reply(urgent))
                 return
@@ -437,10 +456,10 @@ class Engine:
                 return False
             request = dict(row)
             con.execute("UPDATE requests SET status='sending' WHERE id=?",(request["id"],))
-        if self.db.conversation(request['peer_id'])['bot_paused_until']>time.time() and request['outcome'] not in ('consent_revoked','consent_accepted','feedback','handoff'):
+        if self.db.conversation(request['peer_id'])['bot_paused_until']>time.time() and request['outcome'] not in ('consent_revoked','consent_accepted','feedback','handoff','emergency_guidance'):
             self.db.execute("UPDATE requests SET status='cancelled',reply=NULL,reason='bot_paused' WHERE id=?",(request['id'],))
             return True
-        if request['outcome'] in ('thanks','greeting','farewell','staff_timeout'):
+        if request['outcome'] in ('thanks','greeting','farewell','staff_timeout','feedback_prompt') or request['outcome'].startswith('feedback_confirmation_'):
             current=self.db.conversation(request['peer_id'])
             superseded=request['outcome']=='staff_timeout' and self.db.one("SELECT 1 FROM requests WHERE peer_id=? AND id>? AND input_type!='service'",(request['peer_id'],request['id']))
             if current['human_mode'] or current['generation']!=request['ai_generation'] or superseded:
@@ -488,15 +507,25 @@ class Engine:
                 transport.mark_human(request["peer_id"])
                 return True
         try:
+            if request['outcome']=='feedback_prompt':
+                result, sent_at=Feedback(self.db).check_prompt(request,transport.api,self)
+                if result=='already_sent':
+                    Feedback(self.db).record_bot_delivery(request,now=sent_at)
+                    return True
+                if result=='cancel':
+                    self.db.execute("UPDATE requests SET status='cancelled',reason='confirmation_outdated',updated_at=? WHERE id=?",(time.time(),request['id']))
+                    return True
+                if result=='retry':
+                    raise RuntimeError('Confirmation preflight unavailable')
             if request.get('flight_valid_until') and time.time() >= request['flight_valid_until']:
                 # A queued/retried VK message must refresh operational data before sending.
                 self.db.execute("UPDATE requests SET status='pending',reply=NULL,reason='flight_refresh',flight_valid_until=NULL WHERE id=?", (request['id'],))
                 return True
-            transport.send(request["peer_id"],request["reply"],request["keyboard"],request["random_id"])
+            transport.send(request["peer_id"],display_reply(request["reply"],request["keyboard"]),request["keyboard"],request["random_id"])
         except Exception:
             attempts = request["send_attempts"]+1
             self.db.execute("UPDATE requests SET status=?,send_attempts=?,error='Ошибка отправки VK',updated_at=? WHERE id=?",("failed" if attempts>=3 else "ready",attempts,time.time(),request["id"]))
-            if attempts >= 3 and not request['outcome'].startswith('feedback') and request['outcome']!='staff_timeout':
+            if attempts >= 3 and not request['outcome'].startswith('feedback') and request['outcome'] not in ('staff_timeout','emergency_guidance'):
                 self.db.handoff(request,"delivery_failed")
                 transport.mark_human(request["peer_id"])
         else:
