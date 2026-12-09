@@ -1,5 +1,5 @@
 **
-!requirements.lock
+!requirements.txt
 !bot.py
 !admin.py
 !pulkovo/
@@ -15,7 +15,3 @@ pulkovo/**/*.pyc
 **/*.sqlite3*
 **/*.pem
 **/*.key
-
-!scripts/
-!scripts/repair-reviewed-knowledge.py
-!deploy/knowledge-repairs-20261208.json

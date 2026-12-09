@@ -29,7 +29,7 @@ VK Long Poll, GigaChat, PostgreSQL 17 и админка на FastAPI. PostgreSQL
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.lock
+.venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python scripts/prepare-deploy.py
 cp .env.example .env
 .venv/bin/python -m pulkovo.cli init-config
@@ -92,7 +92,23 @@ docker compose -f compose.test.yaml down
 
 Все тесты работают на отдельной PostgreSQL, в собственных временных схемах. Рабочие данные и внешние API не используются. Для своей тестовой базы задать `PULKOVO_TEST_DATABASE_URL`; имя базы должно начинаться с `test_` или заканчиваться `_test`.
 
-Для живой проверки GigaChat отдельно: `python check_gigachat.py`. Команда `python -m pulkovo.cli evaluate tests/fixtures/routing.regression.jsonl --live` передает тестовые вопросы и опубликованный каталог в GigaChat, расходует токены и не отправляет сообщения в VK.
+Для проверки авторизации GigaChat: `python -m pulkovo.cli check-gigachat`. Команда использует те же настройки, файлы секретов и сертификаты, что и бот, не подключается к PostgreSQL и не отправляет переписку в модель. В Docker: `docker compose --env-file .env.docker run --rm --no-deps migrate python -m pulkovo.cli check-gigachat`.
+
+Команда `python -m pulkovo.cli evaluate tests/fixtures/routing.regression.jsonl --live` передает тестовые вопросы и опубликованный каталог в GigaChat, расходует токены и не отправляет сообщения в VK.
+
+## Файлы зависимостей и Docker
+
+| Файл | Назначение |
+| --- | --- |
+| `requirements.txt` | Все зависимости приложения с фиксированными версиями. Один список для Docker и локального запуска. |
+| `requirements-dev.txt` | Подключает основной список и добавляет библиотеку для тестирования админки. На сервере не нужен. |
+| `requirements-local.txt` | Необязательная локальная модель поиска для экспериментов через `evaluate --strategy local`. Обычному боту не нужна. |
+| `Dockerfile` | Собирает образ приложения. |
+| `compose.yaml` | Запускает PostgreSQL, миграции, админку и бота на сервере. |
+| `compose.local.yaml` | Дополняет основной Compose для ноутбука: локальный порт БД и DNS. На сервере не используется. |
+| `compose.test.yaml` | Запускает отдельную временную БД для тестов. Рабочие данные не затрагивает. |
+
+Для развертывания достаточно `Dockerfile`, `compose.yaml` и основного `requirements.txt` вместе с кодом и файлами из `deploy/`, указанными в инструкции. Разовые исправления базы знаний хранятся в Git для воспроизводимости, но не включаются в Docker-образ и не выполняются при запуске.
 
 ## Структура
 

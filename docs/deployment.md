@@ -39,7 +39,7 @@ docker compose --env-file .env.docker up -d postgres
 docker compose --env-file .env.docker run --rm migrate
 ```
 
-Сборка использует фиксированные версии Python-пакетов из `requirements.lock`. При обновлении зависимостей нужно обновить lock-файл, повторить тесты и пересобрать образ. Мажорную версию PostgreSQL не меняют заменой тега образа: для этого нужен отдельный план обновления БД.
+Сборка использует фиксированные версии Python-пакетов из `requirements.txt`; тот же список применяется при локальном запуске. При обновлении зависимостей нужно обновить этот файл, повторить тесты и пересобрать образ. Мажорную версию PostgreSQL не меняют заменой тега образа: для этого нужен отдельный план обновления БД.
 
 ## Локальная разработка
 
@@ -143,7 +143,7 @@ docker compose --env-file .env.docker run --rm migrate python -m pulkovo.cli res
 python -m pip download --only-binary=:all: \
   --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux_2_34_x86_64 \
   --python-version 3.14 --implementation cp --abi cp314 \
-  --dest deploy/wheels -r requirements.lock
+  --dest deploy/wheels -r requirements.txt
 docker compose --env-file .env.docker build --build-arg PIP_NO_INDEX=1
 ```
 

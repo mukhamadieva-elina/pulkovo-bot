@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import secrets
 import time
 from pathlib import Path
@@ -18,6 +19,7 @@ def main():
     sub.add_parser("init-config")
     sub.add_parser("migrate")
     sub.add_parser("purge")
+    sub.add_parser("check-gigachat",help="Проверить авторизацию и список моделей без отправки переписки")
     sub.add_parser("reset-admin-password",help="Сбросить пароль admin на сервере и завершить сеансы")
     imp=sub.add_parser("import")
     imp.add_argument("file",type=Path)
@@ -38,6 +40,21 @@ def main():
         print("Настройки созданы. Пароль находится в ADMIN_PASSWORD файла .env; значения секретов скрыты.")
         return
     config=Config.load()
+    if args.command=='check-gigachat':
+        from .ai import AIError, GigaChat
+        try:
+            payload=GigaChat(config).call('GET','/models')
+        except AIError as exc:
+            detail=f'HTTP {exc.http_status}' if exc.http_status else 'ошибка подключения или настроек'
+            raise SystemExit('Не удалось проверить GigaChat: '+detail+'. Проверьте ключ, scope, сеть и сертификаты.') from None
+        models=payload.get('data') if isinstance(payload,dict) else None
+        if not isinstance(models,list):
+            raise SystemExit('Неожиданный формат списка моделей GigaChat.')
+        names=[m.get('id') for m in models if isinstance(m,dict)]
+        names=[name for name in names if isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9_.:/-]{1,100}',name)]
+        print('Авторизация успешна. Доступные модели: '+(', '.join(names) or 'список пуст'))
+        print('Тексты и изображения в модель не отправлялись.')
+        return
     db=Database(config.database_url)
     if args.command=="migrate":
         for row in db.all("SELECT version FROM schema_migrations ORDER BY version"):
