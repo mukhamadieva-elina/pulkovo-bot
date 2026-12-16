@@ -172,8 +172,7 @@ class CityAnswerTests(unittest.TestCase):
 
     def test_partial_or_total_outage_does_not_confirm_nearest_or_no_route(self):
         result = answer_query(self.query(), board_with(flight(), missing=(TODAY+timedelta(days=1),)), now=NOW)
-        self.assertEqual(result.reason, 'flight_partial')
-        self.assertIn('Список может быть неполным', result.text)
+        self.assertEqual((result.outcome, result.reason), ('handoff', 'flight_unavailable'))
         board = Mock(); board.get.side_effect = BoardUnavailable()
         result = answer_query(self.query(), board, now=NOW)
         self.assertEqual(result.reason, 'flight_unavailable')
@@ -235,7 +234,7 @@ class CityEngineTests(FeedbackFixture):
         board = Mock(); board.get.side_effect=BoardUnavailable(); self.engine.flight_board=board
         self.engine.process(self.engine.claim())
         self.engine.deliver(self.transport)
-        self.assertIn('не удалось', self.transport.send.call_args.args[1])
+        self.assertIn(self.db.setting('handoff_text'), self.transport.send.call_args.args[1])
         self.assertNotIn('SU 1', self.transport.send.call_args.args[1])
 
     def test_city_preview_uses_same_source_after_interpretation(self):

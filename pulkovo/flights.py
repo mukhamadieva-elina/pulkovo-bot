@@ -367,7 +367,7 @@ def answer_query(query, board=SHARED_BOARD, *, now=None):
             deadlines.append(deadline)
             matches += [f for f in flights if f.scheduled.date()==day and query['number'] in {normalize_number(n) for n in f.aliases}]
     except BoardUnavailable:
-        return FlightReply(query, 'Сейчас не удалось получить свежие данные табло. Проверьте рейс на сайте аэропорта или повторите запрос позже.\n\n'+board_links(), 'flight_info', 'flight_unavailable')
+        return FlightReply(query, board_links(), 'handoff', 'flight_unavailable')
     if not matches:
         return FlightReply(query, f'Не нашел рейс {query["number"]} на {day:%d.%m.%Y} в доступных данных табло. Это не означает отмену рейса. Проверьте номер рейса и дату вылета из Пулково или прилета в Пулково.\n\n'+board_links(), 'flight_info', 'flight_not_found')
     if len(matches)>1:
@@ -454,13 +454,12 @@ def answer_city_query(query, board, *, now):
     scope = f'на {days[0]:%d.%m.%Y}' if query.get('date') else f'сейчас и до {(today+timedelta(days=2)):%d.%m.%Y}'
     route = f'Пулково → {display_city}' if direction=='departure' else f'{display_city} → Пулково'
     deadline = min(deadlines) if deadlines else None
+    if missing:
+        return FlightReply(query, link, 'handoff', 'flight_unavailable')
     if not flights and not uncertain:
-        if missing:
-            text = 'Сейчас не удалось получить все свежие данные табло. Нельзя подтвердить наличие рейсов по этому направлению. Попробуйте позже.\n\n'+link
-            return FlightReply(query, text, 'flight_info', 'flight_unavailable', deadline)
         qualifier = 'предстоящих рейсов' if nearest else 'рейсов'
         return FlightReply(query, f'По направлению {route} не нашел {qualifier} {scope} в доступных данных табло. Это не означает, что такого маршрута нет.\n\n'+link, 'flight_info', 'flight_not_found', deadline)
-    title = 'Ближайшие рейсы по табло' if nearest and not (missing or uncertain) else 'Рейсы по табло'
+    title = 'Ближайшие рейсы по табло' if nearest and not uncertain else 'Рейсы по табло'
     lines = [f'{title}: {route}', scope.capitalize(), '']
     lines.extend(city_flight_line(f)+'\n' for f in flights[:3])
     if len(flights)>3:
@@ -471,10 +470,8 @@ def answer_city_query(query, board, *, now):
             lines.append(city_flight_line(flight))
         if len(uncertain)>2:
             lines.append(f'Еще рейсов с неуточненным временем: {len(uncertain)-2}. См. табло.')
-    if missing:
-        lines.append('Часть табло недоступна ('+', '.join(d.strftime('%d.%m') for d in missing)+'). Список может быть неполным; ближайший рейс не подтвержден.')
     lines += ['', 'Время московское. Данные могут измениться.', 'Для выхода, стоек или багажной ленты напишите номер рейса и дату.', link]
-    partial = bool(missing or nearest and uncertain)
+    partial = bool(nearest and uncertain)
     return FlightReply(query, '\n'.join(lines), 'flight_info' if partial else 'answer', 'flight_partial' if partial else 'flight_board', deadline)
 
 

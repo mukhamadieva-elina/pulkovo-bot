@@ -1,4 +1,10 @@
 {% extends 'base.html' %}{% block content %}
+<section class="panel"><h2>Автоответы сообщества</h2>
+{% set enabled = settings.bot_enabled == 'true' %}
+<p><strong>{{ 'Автоответы включены' if enabled else 'Отвечают сотрудники' }}</strong></p>
+<p>При отключении новые вопросы поступают в очередь сотрудников. После включения уже переданные диалоги остаются у сотрудника до завершения обращения.</p>
+<form method="post" action="/settings/automation"><input type="hidden" name="csrf" value="{{csrf}}">
+<button name="enabled" value="{{ 'false' if enabled else 'true' }}">{{ 'Отключить автоответы для всех' if enabled else 'Включить автоответы для всех' }}</button></form></section>
 <form method="post" data-settings-form data-consent-preview-url="/settings/consent-preview"><input type="hidden" name="csrf" value="{{csrf}}">
 <section class="panel"><h2>Сообщения бота</h2>
 <label>Приветствие в новой сессии<textarea name="session_intro" rows="3" required maxlength="300">{{settings.session_intro}}</textarea></label>

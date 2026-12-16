@@ -65,7 +65,8 @@ LABELS.update({
     'feedback_confirmation_unavailable':'Кнопка относится к предыдущему ответу',
 })
 LABELS['processing_unavailable']='Не удалось обработать вопрос'
-LABELS['ai_temporarily_unavailable']='Временный сбой ИИ, диалог остается у бота'
+LABELS['ai_temporarily_unavailable']='Временный сбой ИИ'
+LABELS['bot_disabled']='Автоответы отключены для сообщества'
 LABELS.update({'feedback':'Оценка помощи бота','feedback_duplicate':'Оценка уже сохранена','feedback_invalid':'Недействительная оценка'})
 LABELS.update({'inactivity':'Закрыто по неактивности','manual':'Завершено сотрудником'})
 LABELS.update({'off_topic':'Вопрос вне тематики','emergency_child':'Срочно: потерялся ребенок','emergency_safety':'Срочно: безопасность','reaction':'Реакция','attachment_help':'Нужен текст или фото','staff_action_required':'Нужно действие сотрудника','answer_not_helpful':'Готовый ответ не помог','unsafe_request':'Нужна помощь сотрудника по безопасности','out_of_scope':'Вопрос вне тематики','card_requires_staff':'Карточка требует участия сотрудника','bot_paused':'Автоответы отключены','rate_limited':'Сработал лимит сообщений','input_rejected':'Сообщение обработано защитой','message_rate':'Слишком частые сообщения','dialogue_backlog':'Много сообщений в ожидании','queue_capacity':'Очередь заполнена','message_size':'Слишком длинное сообщение','instruction_attempt':'Попытка изменить правила бота','user_ai_budget':'Лимит обработки пользователя','global_ai_budget':'Общий лимит обработки'})
@@ -506,7 +507,7 @@ def create_app(config, database=None):
         if revision==request.query_params.get('revision'):
             return dict(revision=revision)
         active=db.one("SELECT status FROM tickets WHERE peer_id=? AND status IN ('open','waiting_user')",(peer_id,))
-        return dict(revision=revision,html=templates.get_template('_messages.html').render(messages=inbox.timeline(peer_id,limit=30,include_sessions=True),peer_id=peer_id,readonly=False,csrf=request.session['csrf'],group_id=config.group_id),status='Отвечает сотрудник' if c['human_mode'] else 'Автоответы отключены' if c['bot_paused_until']>time.time() else 'Отвечает бот')
+        return dict(revision=revision,html=templates.get_template('_messages.html').render(messages=inbox.timeline(peer_id,limit=30,include_sessions=True),peer_id=peer_id,readonly=False,csrf=request.session['csrf'],group_id=config.group_id),status='Отвечает сотрудник' if c['human_mode'] else 'Автоответы отключены' if c['bot_paused_until']>time.time() or db.setting('bot_enabled')=='false' else 'Отвечает бот')
 
     def selected_statistics_period(request):
         try:
@@ -586,6 +587,15 @@ def create_app(config, database=None):
             values=[datetime.fromtimestamp(r["created_at"],ZoneInfo("UTC")).isoformat(),topic_label(r["topic"]),r["outcome"],r["status"],r["input_type"],r["tokens"],r["duration_ms"]]
             writer.writerow(["'"+v if isinstance(v,str) and v.startswith(("=","+","-","@")) else v for v in values])
         return Response("\ufeff"+output.getvalue(),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=statistics.csv"})
+
+    @router.post('/settings/automation')
+    def set_automation(request: Request):
+        enabled = request.state.form.get('enabled')
+        if enabled not in ('true', 'false'):
+            abort(400, 'Выберите режим работы бота.')
+        db.set_bot_enabled(enabled == 'true')
+        flash(request, 'Автоответы включены.' if enabled == 'true' else 'Новые обращения поступают сотрудникам.')
+        return redirect(url_for('settings_page'))
 
     @router.api_route("/settings",methods=["GET","POST"])
     def settings_page(request: Request):
@@ -679,7 +689,7 @@ def create_app(config, database=None):
                         query,_=ai.flight_query(text)
                     if query is not None:
                         result = answer_query(query)
-                        decision = dict(action=result.outcome, source='flight_board', reply=result.text,
+                        decision = dict(action=result.outcome, source='flight_board', reply=(db.setting('handoff_text')+'\n\n' if result.outcome=='handoff' else '')+result.text,
                                         topic='Рейсы', reason='Данные из табло Пулково. Вопрос разобран ИИ.' if interpret else 'Поиск по табло Пулково без вызова ИИ.')
                         return render(request, "preview.html",title="Проверка ответа",text=text,decision=decision,answer_card=None)
                     if not selected:

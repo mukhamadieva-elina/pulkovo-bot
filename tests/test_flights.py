@@ -352,13 +352,13 @@ class FlightEngineTests(FeedbackFixture):
         self.message('SU6401 сегодня')
         board.get.assert_not_called()
 
-    def test_failure_not_counted_as_answer_or_handoff(self):
+    def test_board_failure_counts_as_handoff(self):
         self.engine.flight_board=Mock();self.engine.flight_board.get.side_effect=BoardUnavailable()
         row=self.message('SU6401 сегодня')
-        self.assertEqual(row['outcome'],'flight_info')
-        self.assertFalse(self.db.conversation(11)['human_mode'])
+        self.assertEqual((row['outcome'],row['reason']),('handoff','flight_unavailable'))
+        self.assertTrue(self.db.conversation(11)['human_mode'])
         self.assertIsNone(self.survey())
-        self.assertEqual(automation_summary(self.db,NOW-1,NOW+1)['automated'],0)
+        self.assertEqual(automation_summary(self.db,NOW-1,NOW+1)['handed_off'],1)
         self.ai.route.assert_not_called()
 
     def test_expired_ready_message_refreshes_before_send(self):
@@ -370,7 +370,7 @@ class FlightEngineTests(FeedbackFixture):
         self.engine.process(self.engine.claim())
         self.engine.deliver(self.transport)
         text=self.transport.send.call_args.args[1]
-        self.assertIn('не удалось получить свежие',text)
+        self.assertIn(self.db.setting('handoff_text'),text)
         self.assertNotIn('Выход на посадку: 18',text)
 
     def test_admin_preview_shows_same_local_reply(self):

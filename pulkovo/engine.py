@@ -133,7 +133,7 @@ class Engine:
                 reply=intro if outcome=='greeting' else intro+'\n\n'+reply
                 if outcome=='greeting' and request.get('_courtesy_notice'):
                     reply+='\n\n'+COURTESY_TEXT
-        self.db.execute("UPDATE requests SET status=?,outcome=?,reason=?,reply=?,intro_text=?,keyboard=?,card_id=?,card_version=?,topic=?,intent=?,tone=?,ai_generation=?,prompt_tokens=?,completion_tokens=?,updated_at=? WHERE id=?", (
+        self.db.execute("UPDATE requests SET status=?,outcome=?,reason=?,reply=?,intro_text=?,keyboard=?,card_id=?,card_version=?,topic=?,intent=?,tone=?,ai_generation=?,prompt_tokens=?,completion_tokens=?,updated_at=? WHERE id=? AND coalesce(reason,'')<>'bot_disabled'", (
             "ready" if reply else "done",outcome,reason,reply,intro,keys or self.normal_keyboard(),card["id"] if card else None,card["version"] if card else None,card["topic"] if card else decision.get("topic"),str(decision.get("intent",""))[:250],decision.get("tone"),generation,int(usage.get("prompt_tokens",0)),int(usage.get("completion_tokens",0)),time.time(),request["id"]))
         self.db.execute('UPDATE requests SET answer_cards=? WHERE id=?',(json.dumps(answer_cards or [],ensure_ascii=False),request['id']))
         self.db.execute('UPDATE requests SET feedback_keyboard=? WHERE id=?',(feedback_keys or '',request['id']))
@@ -143,9 +143,18 @@ class Engine:
             self.db.execute('UPDATE requests SET consent_prompt_version=?,consent_prompt_generation=? WHERE id=?',
                 (shown,self.db.conversation(request['peer_id'])['generation'],request['id']))
 
-    def to_human(self, request, reason, decision=None, usage=None, card=None, reply=None):
+    def to_human(self, request, reason, decision=None, usage=None, card=None, reply=None, *, include_links=False):
         self.db.handoff(request,reason)
-        self.prepare(request,"handoff",reply or self.db.setting("handoff_text"),reason=reason,decision=decision,usage=usage,card=card)
+        self.prepare(request,"handoff",reply or self.db.setting("handoff_text"),reason=reason,decision=decision,usage=usage,card=card,include_links=include_links)
+
+    def reserve_ai(self, request, protection):
+        peer = request['peer_id']
+        reason = protection.reserve_ai(peer)
+        if reason == 'global_ai_budget':
+            self.to_human(request, reason)
+        elif reason:
+            self.prepare(request, 'rate_limited', AI_LIMIT_TEXT if protection.notice(peer, reason) else None, reason=reason)
+        return not reason
 
     def thank(self, request, generation, usage=None):
         self.db.execute('UPDATE conversations SET clarification_count=0 WHERE peer_id=?',(request['peer_id'],))
@@ -295,38 +304,27 @@ class Engine:
                     query, interpret = flight_input(request['text'],previous)
                 if interpret:
                     stage = 'flight_intent'
-                    if self.config.external_user_data:
-                        limit=protection.reserve_ai(peer)
-                        if limit:
-                            self.prepare(request,'rate_limited',AI_LIMIT_TEXT if protection.notice(peer,limit) else None,reason=limit)
-                            return
-                        ai_reserved=True
-                    try:
-                        if not self.config.external_user_data:
-                            raise AIError('Разбор свободных вопросов отключен')
-                        query, extracted_usage=self.ai.flight_query(request['text'],previous,guard)
-                        for key in usage:
-                            usage[key]+=int(extracted_usage.get(key,0))
-                        if not guard():
-                            raise AccessStopped('Диалог изменен во время разбора вопроса')
-                    except AccessStopped:
-                        raise
-                    except AIError as exc:
-                        if not guard():
-                            raise AccessStopped('Диалог изменен во время разбора вопроса')
-                        for key in usage:
-                            usage[key] += int(exc.usage.get(key,0))
-                        record_processing_error(self.db,request,exc,stage)
-                        if previous:
-                            self.db.execute('UPDATE requests SET flight_query=? WHERE id=?',(json.dumps(previous),request['id']))
-                        self.prepare(request,'clarify','Уточните, пожалуйста, номер рейса или город и день, который Вас интересует?',
-                            reason='flight_interpretation_failed',generation=generation,usage=usage)
+                    if not self.config.external_user_data:
+                        self.to_human(request, "external_processing_not_enabled")
                         return
+                    if not self.reserve_ai(request, protection):
+                        return
+                    ai_reserved = True
+                    query, extracted_usage = self.ai.flight_query(request['text'], previous, guard)
+                    for key in usage:
+                        usage[key] += int(extracted_usage.get(key, 0))
+                    if not guard():
+                        raise AccessStopped('Диалог изменен во время разбора вопроса')
                 if query is not None:
                     stage = 'flight_board'
                     result = answer_query(query, self.flight_board)
                     if not self.db.allowed(peer, conversation['generation']) or not consent_configured(self.db.settings()):
                         self.prepare(request, 'cancelled', reason='state_changed_before_send')
+                        return
+                    if result.outcome == 'handoff':
+                        notice = self.db.setting('handoff_text') + '\n\n' + result.text
+                        self.to_human(request, result.reason, decision={'topic':'Рейсы'}, usage=usage,
+                                      reply=notice, include_links=True)
                         return
                     self.db.execute('UPDATE requests SET flight_query=?,flight_valid_until=? WHERE id=?',
                         (json.dumps(result.query), result.valid_until, request['id']))
@@ -337,9 +335,7 @@ class Engine:
             if not self.config.external_user_data:
                 self.to_human(request,"external_processing_not_enabled")
                 return
-            limit=None if ai_reserved else protection.reserve_ai(peer)
-            if limit:
-                self.prepare(request,'rate_limited',AI_LIMIT_TEXT if protection.notice(peer,limit) else None,reason=limit)
+            if not ai_reserved and not self.reserve_ai(request, protection):
                 return
             stage = 'knowledge_base'
             cards = self.db.cards(eligible=True)
@@ -430,12 +426,9 @@ class Engine:
                     usage[key] += int(exc.usage.get(key,0))
             if generation is not None and (not self.db.allowed(peer,generation) or not consent_configured(self.db.settings())):
                 self.prepare(request,'cancelled',reason='consent_or_dialogue_changed',usage=usage)
-            elif isinstance(exc,AIError) and exc.retryable and generation is not None:
-                self.prepare(request,'processing_unavailable',
-                    'Сейчас не удалось обработать вопрос. Попробуйте отправить его чуть позже.',
-                    reason='ai_temporarily_unavailable',generation=generation,usage=usage)
             else:
-                self.to_human(request,"processing_error",usage=usage)
+                reason = "ai_temporarily_unavailable" if isinstance(exc, AIError) and exc.retryable else "processing_error"
+                self.to_human(request, reason, usage=usage)
             record_processing_error(self.db,request,exc,stage)
         finally:
             self.db.execute("UPDATE requests SET duration_ms=? WHERE id=?",(int((time.monotonic()-start)*1000),request["id"]))
@@ -458,13 +451,13 @@ class Engine:
             request = dict(row)
             con.execute("UPDATE requests SET status='sending' WHERE id=?",(request["id"],))
         if self.db.conversation(request['peer_id'])['bot_paused_until']>time.time() and request['outcome'] not in ('consent_revoked','consent_accepted','feedback','handoff','emergency_guidance'):
-            self.db.execute("UPDATE requests SET status='cancelled',reply=NULL,reason='bot_paused' WHERE id=?",(request['id'],))
+            self.db.execute("UPDATE requests SET status='cancelled',reply=NULL,reason='bot_paused' WHERE id=? AND status='sending'",(request['id'],))
             return True
         if request['outcome'] in ('thanks','greeting','farewell','staff_timeout','feedback_prompt') or request['outcome'].startswith('feedback_confirmation_'):
             current=self.db.conversation(request['peer_id'])
             superseded=request['outcome']=='staff_timeout' and self.db.one("SELECT 1 FROM requests WHERE peer_id=? AND id>? AND input_type!='service'",(request['peer_id'],request['id']))
             if current['human_mode'] or current['generation']!=request['ai_generation'] or superseded:
-                self.db.execute("UPDATE requests SET status='cancelled',reply=NULL WHERE id=?",(request['id'],))
+                self.db.execute("UPDATE requests SET status='cancelled',reply=NULL WHERE id=? AND status='sending'",(request['id'],))
                 return True
         elif request["ai_generation"] is not None:
             refs=json.loads(request.get('answer_cards') or '[]')
@@ -499,7 +492,7 @@ class Engine:
                 stale_card=stale_card or body not in expected
             permitted = self.db.allowed(request["peer_id"],request["ai_generation"]) and consent_configured(self.db.settings())
             if not permitted or stale_card:
-                self.db.execute("UPDATE requests SET status='cancelled',reason='state_changed_before_send' WHERE id=?",(request["id"],))
+                self.db.execute("UPDATE requests SET status='cancelled',reason='state_changed_before_send' WHERE id=? AND status='sending'",(request["id"],))
                 self.db.handoff(request,"state_changed_before_send")
                 if permitted:
                     # Replace the obsolete answer with a normal, retryable
@@ -518,18 +511,20 @@ class Engine:
                     Feedback(self.db).record_bot_delivery(request,now=sent_at)
                     return True
                 if result=='cancel':
-                    self.db.execute("UPDATE requests SET status='cancelled',reason='confirmation_outdated',updated_at=? WHERE id=?",(time.time(),request['id']))
+                    self.db.execute("UPDATE requests SET status='cancelled',reason='confirmation_outdated',updated_at=? WHERE id=? AND status='sending'",(time.time(),request['id']))
                     return True
                 if result=='retry':
                     raise RuntimeError('Confirmation preflight unavailable')
             if request.get('flight_valid_until') and time.time() >= request['flight_valid_until']:
                 # A queued/retried VK message must refresh operational data before sending.
-                self.db.execute("UPDATE requests SET status='pending',reply=NULL,reason='flight_refresh',flight_valid_until=NULL WHERE id=?", (request['id'],))
+                self.db.execute("UPDATE requests SET status='pending',reply=NULL,reason='flight_refresh',flight_valid_until=NULL WHERE id=? AND status='sending'", (request['id'],))
+                return True
+            if not self.db.one("SELECT 1 FROM requests WHERE id=? AND status='sending'", (request['id'],)):
                 return True
             transport.send(request["peer_id"],display_reply(request["reply"],request["keyboard"]),request["keyboard"],request["random_id"])
         except Exception:
             attempts = request["send_attempts"]+1
-            self.db.execute("UPDATE requests SET status=?,send_attempts=?,error='Ошибка отправки VK',updated_at=? WHERE id=?",("failed" if attempts>=3 else "ready",attempts,time.time(),request["id"]))
+            self.db.execute("UPDATE requests SET status=?,send_attempts=?,error='Ошибка отправки VK',updated_at=? WHERE id=? AND status='sending'",("failed" if attempts>=3 else "ready",attempts,time.time(),request["id"]))
             if attempts >= 3 and not request['outcome'].startswith('feedback') and request['outcome'] not in ('staff_timeout','emergency_guidance'):
                 self.db.handoff(request,"delivery_failed")
                 transport.mark_human(request["peer_id"])

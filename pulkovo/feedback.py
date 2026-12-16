@@ -216,6 +216,13 @@ class Feedback:
         peer = request['peer_id']
         with self.db.connect() as con:
             con.lock_writes()
+            # VK can acknowledge an in-flight send after the switch moved its question to staff.
+            if con.execute("""UPDATE requests SET status='sent',outcome=?,reply=?,keyboard=?,
+                    send_attempts=send_attempts+1,updated_at=?
+                    WHERE id=? AND reason='bot_disabled' AND status='done'""",
+                    (request['outcome'],request['reply'],request['keyboard'],now,request['id'])).rowcount:
+                record_delivery(con,request['id'],now)
+                return
             con.execute("UPDATE requests SET status='sent',send_attempts=send_attempts+1,updated_at=? WHERE id=?", (now, request['id']))
             if not request['outcome'].startswith('feedback'):
                 record_delivery(con,request['id'],now)
@@ -382,7 +389,7 @@ class Feedback:
     def _eligible(self, con, survey, now):
         state = con.execute('SELECT * FROM conversations WHERE peer_id=?', (survey['peer_id'],)).fetchone()
         settings = dict(con.execute('SELECT key,value FROM settings'))
-        if (settings.get('feedback_enabled') != 'true' or settings.get('consent_ready') != 'true' or not state or state['human_mode'] or state['bot_paused_until']>now
+        if (settings.get('bot_enabled') != 'true' or settings.get('feedback_enabled') != 'true' or settings.get('consent_ready') != 'true' or not state or state['human_mode'] or state['bot_paused_until']>now
                 or state['generation'] != survey['generation'] or (state['clarification_count'] and not survey['manual_requested'])
                 or state['consent_state'] != 'accepted' or state['consent_version'] != settings['consent_version']):
             return 'dialogue_changed'

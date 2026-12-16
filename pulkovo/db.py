@@ -14,6 +14,7 @@ from .sessions import close_session, ensure_session, expire_idle, incoming_sessi
 
 
 DEFAULT_SETTINGS = {
+    "bot_enabled": "true",
     "session_intro": SESSION_INTRO,
     "search_strategy": "full", "search_limit": "8",
     "max_clarifications": "2", "consent_version": "draft-1", "consent_ready": "false",
@@ -21,6 +22,14 @@ DEFAULT_SETTINGS = {
     "handoff_text": "Обращение передано сотруднику. Автоматические ответы в этом диалоге приостановлены.",
     "retention_days": "30", "waiting_user_timeout_hours": "24", "feedback_enabled": "true",
 }
+
+
+def message_control(payload):
+    try:
+        value = json.loads(payload or '{}')
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 class Database:
@@ -56,6 +65,39 @@ class Database:
             con.executemany("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(k, str(v)) for k, v in values.items()])
             if values.get('feedback_enabled') == 'false':
                 con.execute("UPDATE feedback_surveys SET status='cancelled',reason='disabled',updated_at=? WHERE status IN ('pending','sending')", (time.time(),))
+
+    def set_bot_enabled(self, enabled):
+        value = 'true' if enabled else 'false'
+        with self.connect() as con:
+            con.lock_writes()
+            changed = con.execute("UPDATE settings SET value=? WHERE key='bot_enabled' AND value<>?", (value, value))
+            if not changed.rowcount:
+                return
+            if not enabled:
+                queued = con.execute("""SELECT id,peer_id,payload,input_type FROM requests
+                    WHERE status IN ('pending','processing','ready','sending') ORDER BY id""").fetchall()
+                for request in queued:
+                    self._route_manual(con, request)
+                con.execute("UPDATE feedback_surveys SET status='cancelled',reason='bot_disabled',updated_at=? WHERE status IN ('pending','sending')", (time.time(),))
+            con.execute("INSERT INTO audit(action,target,created_at) VALUES ('bot_enabled',?,?)", (value, time.time()))
+
+    def _route_manual(self, con, request):
+        control = message_control(request['payload'])
+        action = control.get('action')
+        if request['input_type'] != 'service' and action not in ('feedback', 'feedback_open', 'agree', 'revoke'):
+            reason = 'bot_disabled'
+            if action == 'decline':
+                reason = 'consent_declined'
+            elif action == 'operator':
+                reason = 'user_requested_operator'
+            urgent = control.get('local_intent') in ('emergency_child', 'emergency_safety')
+            if urgent:
+                reason = control['local_intent']
+            existing = con.execute("SELECT id FROM tickets WHERE peer_id=? AND status IN ('open','waiting_user')", (request['peer_id'],)).fetchone()
+            if urgent or not existing:
+                self._handoff(con, request, reason)
+        con.execute("""UPDATE requests SET status='done',outcome='human_mode',reason='bot_disabled',
+            reply=NULL,keyboard=NULL,feedback_keyboard='',updated_at=? WHERE id=?""", (time.time(), request['id']))
 
     def _refresh_ticket_topics(self, con, peer_id):
         for ticket in con.execute("SELECT * FROM tickets WHERE peer_id=? AND status IN ('open','waiting_user') AND topic_source='auto'",(peer_id,)).fetchall():
@@ -200,16 +242,12 @@ class Database:
 
     def allowed(self, peer_id, generation=None):
         c = self.conversation(peer_id)
-        return c["consent_state"] == "accepted" and c["consent_version"] == self.setting("consent_version") and not c["human_mode"] and c['bot_paused_until'] <= time.time() and (generation is None or c["generation"] == generation)
+        settings = self.settings()
+        return settings['bot_enabled'] == 'true' and c["consent_state"] == "accepted" and c["consent_version"] == settings["consent_version"] and not c["human_mode"] and c['bot_paused_until'] <= time.time() and (generation is None or c["generation"] == generation)
 
     def enqueue(self, peer_id, user_id, event_key, text="", attachments=None, payload="", *, vk_cmid=0, vk_date=0, is_feedback=False, protect=False):
         c = self.conversation(peer_id, user_id)
-        try:
-            control=json.loads(payload or '{}')
-            if not isinstance(control,dict):
-                control={}
-        except (TypeError,ValueError):
-            control={}
+        control = message_control(payload)
         # Переписка с сотрудником хранится для админки независимо от согласия на ИИ.
         # Передача в ИИ отдельно ограничена allowed() и human_mode.
         permitted = bool(c['human_mode']) or (c["consent_state"] == "accepted" and c["consent_version"] == self.setting("consent_version"))
@@ -218,7 +256,10 @@ class Database:
             con.lock_writes()
             if con.execute('SELECT 1 FROM requests WHERE event_key=?',(event_key,)).fetchone():
                 return None
-            limited,notice = admit(con,peer_id,control,c['human_mode'],time.time()) if protect else ('',False)
+            manual = con.execute("SELECT value FROM settings WHERE key='bot_enabled'").fetchone()[0] == 'false'
+            if manual and control.get('action') in (None, 'operator'):
+                permitted = True  # Новый вопрос сразу поступает сотруднику.
+            limited,notice = admit(con,peer_id,control,c['human_mode'] or manual,time.time()) if protect else ('',False)
             if limited:
                 cancel_pending(con,peer_id,'rate_limited')
             if limited and not notice:
@@ -238,6 +279,8 @@ class Database:
             elif cur.rowcount and is_feedback:
                 token=control.get('token','')
                 con.execute('UPDATE requests SET session_id=(SELECT r.session_id FROM feedback_surveys f JOIN requests r ON r.id=f.request_id WHERE f.peer_id=? AND f.token=?) WHERE id=?',(peer_id,token,cur.lastrowid))
+            if manual and cur.rowcount:
+                self._route_manual(con, dict(id=cur.lastrowid,peer_id=peer_id,payload=payload,input_type='incoming'))
             return cur.lastrowid
 
     def staff_replied(self, peer_id, event_key, admin_id, vk_cmid, sent_at, *, expected_ticket_id=None, text=None, attachments=None, source='vk', staff_name='', basis_request_id=None, history_only=False):
@@ -292,13 +335,18 @@ class Database:
     def handoff(self, request, reason):
         with self.connect() as con:
             con.lock_writes()
-            ensure_session(con,request['peer_id'],time.time())
-            con.execute("UPDATE conversations SET human_mode=1,generation=generation+1,updated_at=? WHERE peer_id=?", (time.time(), request["peer_id"]))
-            cancel_pending(con,request['peer_id'],'handoff')
-            con.execute('INSERT INTO tickets(peer_id,request_id,reason,created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING', (request["peer_id"], request["id"], reason, time.time()))
-            if reason.startswith('emergency_'):
-                con.execute("UPDATE tickets SET reason=?,status='open',auto_close_paused=1 WHERE peer_id=? AND status IN ('open','waiting_user')",(reason,request['peer_id']))
-            self._refresh_ticket_topics(con,request['peer_id'])
+            if con.execute("SELECT 1 FROM requests WHERE id=? AND reason='bot_disabled'", (request['id'],)).fetchone():
+                return
+            self._handoff(con, request, reason)
+
+    def _handoff(self, con, request, reason):
+        ensure_session(con,request['peer_id'],time.time())
+        con.execute("UPDATE conversations SET human_mode=1,generation=generation+1,updated_at=? WHERE peer_id=?", (time.time(), request["peer_id"]))
+        cancel_pending(con,request['peer_id'],'handoff')
+        con.execute('INSERT INTO tickets(peer_id,request_id,reason,created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING', (request["peer_id"], request["id"], reason, time.time()))
+        if reason.startswith('emergency_'):
+            con.execute("UPDATE tickets SET reason=?,status='open',auto_close_paused=1 WHERE peer_id=? AND status IN ('open','waiting_user')",(reason,request['peer_id']))
+        self._refresh_ticket_topics(con,request['peer_id'])
 
     def _check_dialogue_revision(self, con, peer_id, expected_revision):
         if expected_revision is not None:
@@ -378,6 +426,8 @@ class Database:
         now=time.time() if now is None else now
         with self.connect() as con:
             con.lock_writes()
+            if con.execute("SELECT value FROM settings WHERE key='bot_enabled'").fetchone()[0] == 'false':
+                return False
             ticket=con.execute("""SELECT t.* FROM tickets t JOIN conversations c ON c.peer_id=t.peer_id
                 WHERE t.id=? AND t.status='open' AND t.auto_close_paused=0
                 AND coalesce(t.staff_wait_started_at,t.created_at)<=? AND c.human_mode=1 AND c.bot_paused_until<=?
@@ -407,6 +457,8 @@ class Database:
         now=time.time() if now is None else now
         with self.connect() as con:
             con.lock_writes()
+            if con.execute("SELECT value FROM settings WHERE key='bot_enabled'").fetchone()[0] == 'false':
+                return False
             hours=int(con.execute("SELECT value FROM settings WHERE key='waiting_user_timeout_hours'").fetchone()[0])
             if hours<=0:
                 return False

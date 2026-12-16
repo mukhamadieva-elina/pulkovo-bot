@@ -105,7 +105,8 @@ class ReplyLinkEngineTests(FeedbackFixture):
         self.engine.flight_board=Mock()
         self.engine.flight_board.get.side_effect=BoardUnavailable()
         row=self.message('SU2831 сегодня')
-        self.assertEqual(row['outcome'],'flight_info')
+        self.assertEqual((row['outcome'],row['reason']),('handoff','flight_unavailable'))
+        self.assertIn(self.db.setting('handoff_text'), row['reply'])
         self.assertEqual([action['label'] for action in actions(row)],['Табло вылетов','Табло прилетов'])
         self.ai.route.assert_not_called()
 

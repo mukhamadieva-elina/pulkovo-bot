@@ -77,13 +77,12 @@ class FlightIntentEngineTests(FeedbackFixture):
         self.assertIsNone(row['flight_query'])
         reserve.assert_called_once()
 
-    def test_interpretation_failure_does_not_invent_city_or_handoff(self):
+    def test_interpretation_failure_transfers_to_staff(self):
         self.message('DP569 сегодня')
         self.ai.flight_query.side_effect=AIError('Unavailable')
         row=self.message('Вчера был такой рейс?')
-        self.assertEqual(row['outcome'],'clarify')
-        self.assertEqual(json.loads(row['flight_query'])['number'],'DP569')
-        self.assertFalse(self.db.conversation(11)['human_mode'])
+        self.assertEqual((row['outcome'],row['reason']),('handoff','processing_error'))
+        self.assertTrue(self.db.conversation(11)['human_mode'])
         self.ai.route.assert_not_called()
 
     def test_no_interpretation_without_consent_or_during_staff_mode(self):
