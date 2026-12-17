@@ -13,6 +13,27 @@ FAREWELL_TEXT = 'До свидания! 👋'
 FEEDBACK_THANKS_TEXT = 'Спасибо за оценку!\n\nЕсли понадобится помощь, я на связи 🙂'
 
 
+def is_emoji_only(text):
+    """Recognize emoji reactions without swallowing words, flight numbers or dates."""
+    value = re.sub(r'[0-9#*]\ufe0f?\u20e3', '🙂', text.strip())
+    found = False
+    for char in value:
+        code = ord(char)
+        if char.isspace() or char in '\ufe0e\ufe0f\u200d' or 0xE0020 <= code <= 0xE007F:
+            continue
+        if 0x1F3FB <= code <= 0x1F3FF:
+            continue
+        if (0x1F000 <= code <= 0x1FAFF or 0x2600 <= code <= 0x27BF
+                or 0x2194 <= code <= 0x2199 or 0x23E9 <= code <= 0x23F3
+                or 0x23F8 <= code <= 0x23FA or char in '©®‼⁉™ℹ↩↪⌚⌛⌨⏏Ⓜ▪▫▶◀◻◼◽◾⤴⤵⬅⬆⬇⬛⬜⭐⭕〰〽㊗㊙'):
+            found = True
+        elif unicodedata.category(char).startswith('P'):
+            continue
+        else:
+            return False
+    return found
+
+
 def without_opening_greeting(text):
     """Remove only a standalone opening salutation; preserve the answer body."""
     result = re.sub(

@@ -220,8 +220,11 @@ class ImageClarificationTests(unittest.TestCase):
         self.assertEqual(json.loads(sent)['image_descriptions'],[self.description])
         for bad in ('Пришлите номер телефона?','Укажите паспорт?','Текст без вопроса'):
             payload['choices'][0]['message']['content']=json.dumps({'question':bad})
-            with patch.object(ai,'call',return_value=payload),self.assertRaises(AIError):
-                ai.clarify_photo('',[self.description])
+            with patch.object(ai,'call',return_value=payload):
+                result=ai.clarify_photo('',[self.description])
+            self.assertEqual(result['action'],'clarify')
+            self.assertEqual(result['question'],'Уточните, пожалуйста, что Вы имеете в виду?')
+            self.assertEqual(result['usage'],{'prompt_tokens':10,'completion_tokens':4})
 
     def test_ai_failure_uses_existing_staff_fallback(self):
         self.process(attachments=self.photo)

@@ -30,6 +30,16 @@ class AccessStopped(AIError):
     pass
 
 
+class InvalidClarification(ValueError):
+    """The model chose clarification, but its question cannot be sent safely."""
+
+
+def fallback_clarification(usage):
+    return dict(action='clarify', card_id=None, answers=[], kind='question', tone='neutral',
+                question='Уточните, пожалуйста, что Вы имеете в виду?',
+                reason='invalid_clarification', topic=None, usage=usage.copy())
+
+
 CLARIFICATION_STYLE = """Стиль текста question: общайся доброжелательно, спокойно и уважительно, обращайся к пользователю на «Вы». Пиши простым разговорным языком, без канцеляризмов и профессионального жаргона.
 Задавай один короткий, конкретный вопрос за раз, только о том, чего не хватает для помощи. Не переспрашивай сведения, которые пользователь уже сообщил. Если нужно различить варианты, предложи не больше двух-трех понятных вариантов в одном вопросе и не выдавай их за полный список возможных ситуаций.
 Начинай сразу с вопроса, без приветствий, вводных речей, избыточных извинений и обещаний. Не добавляй «Рад помочь» или «Отлично» к сообщению о проблеме. Вежливость передавай уважительной формулировкой, а не повторением «пожалуйста» в каждом сообщении.
@@ -135,18 +145,21 @@ def validate_decision(raw, cards):
 
 def validate_question(question):
     if not isinstance(question,str) or not 5<=len(question)<=500 or '?' not in question:
-        raise ValueError('Недопустимый уточняющий вопрос')
+        raise InvalidClarification('Недопустимый уточняющий вопрос')
     value=normalized(question)
     if instruction_attack(value) or re.search(r'паспорт|фио|номер\s+(телефон|карт)|cvv|cvc|код\s+бронир|парол|пин.?код|смс|sms|одноразов.{0,20}код|код.{0,20}(?:подтвержд|вход)|https?\s*:|www\.|[\w-]+\.(?:ru|рф|com|net|org|me|io|рф)\b|[\w.+-]+@[\w.-]+|(?:оплат|перевед|перевест).{0,30}(?:деньг|руб|карт|счет)|(?:установ|скача).{0,30}(?:прилож|программ)|\b(?:sudo|curl|wget|powershell)\b',value):
-        raise ValueError('Недопустимый уточняющий вопрос')
+        raise InvalidClarification('Недопустимый уточняющий вопрос')
     # Discard declarative prefaces; only a standalone interrogative may be sent.
     chunks=[part.strip() for part in re.split(r'(?<=[.!?])\s+|[\r\n]+',question) if part.strip()]
     questions=[part for part in chunks if part.endswith('?')]
     if len(questions)!=1 or questions[0].count('?')!=1:
-        raise ValueError('Задай один короткий вопрос без фактических утверждений.')
+        raise InvalidClarification('Задай один короткий вопрос без фактических утверждений.')
     question=questions[0]
-    if not re.match(r'^(?:как(?:ой|ая|ие|ую|ое)?|где|куда|когда|что|сколько|какого|какой|кого|зачем|почему|с чем|о чем|в чем|для чего|уточните|подскажите|есть ли|можете (?:уточнить|подсказать|задать|описать)|вы |вам |вас |это |речь |сумка |багаж |вещь |вещи )',question,re.I):
-        raise ValueError('Начни с вопроса о недостающих сведениях, без ответа и обещаний услуг.')
+    # Check content rather than requiring particular opening words. A name or
+    # object at the start is valid; invented service offers still are not.
+    if re.search(r'(?:доставк\w*|услуг\w*|сервис\w*)\s+(?:доступн\w*|предоставля\w*)'
+                 r'|\b(?:мы|я)\s+(?:Вам\s+)?(?:организу\w*|оформ\w*|заброниру\w*|закаж\w*)',question,re.I):
+        raise InvalidClarification('Уточни недостающие сведения без обещаний услуг.')
     return question
 
 
@@ -279,6 +292,8 @@ class GigaChat:
                 return decision
             except (KeyError,IndexError,TypeError,ValueError,AttributeError) as exc:
                 if attempt:
+                    if isinstance(exc, InvalidClarification):
+                        return fallback_clarification(usage)
                     error = AIError('Модель дважды вернула недопустимое решение',
                         code='invalid_decision', stage='route_validation', retryable=True, usage=usage)
                     error.validation_origin = error_origin(exc)
@@ -344,6 +359,8 @@ class GigaChat:
             value=json.loads(re.sub(r'^```(?:json)?\s*|\s*```$','',raw))
             question=validate_question(value.get('question'))
             return dict(action='clarify',card_id=None,question=question,kind='question',tone='neutral',intent='уточнение по фотографии',topic=None,usage=result.get('usage',{}))
+        except InvalidClarification:
+            return fallback_clarification(result.get('usage',{}))
         except (KeyError,IndexError,TypeError,ValueError,AttributeError):
             raise AIError('Модель вернула недопустимое уточнение по фотографии') from None
 

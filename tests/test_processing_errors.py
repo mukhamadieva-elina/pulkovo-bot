@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from pulkovo.ai import AIError, AccessStopped, GigaChat
+from pulkovo.ai import AIError, AccessStopped, GigaChat, validate_question
 from pulkovo.flight_intent import flight_input
 from pulkovo.operator import OperatorInbox
 from pulkovo.statistics import automation_summary
@@ -63,6 +63,49 @@ class ProcessingErrorTests(FeedbackFixture):
         self.assertEqual((row['outcome'], row['reason']), ('handoff', 'global_ai_budget'))
         self.assertEqual(self.db.one('SELECT reason FROM tickets')['reason'], 'global_ai_budget')
         self.ai.route.assert_not_called()
+
+    def test_clarifications_can_start_with_names_objects_and_other_phrases(self):
+        for question in ('Егор — это человек или животное?',
+                         'Ребенок полетит с Вами или без сопровождения?',
+                         'Лекарство жидкое или в таблетках?',
+                         'Правильно ли я понимаю, что Вы встречаете пассажира?',
+                         'Нужна парковка на несколько часов или дней?'):
+            with self.subTest(question=question):
+                self.assertEqual(validate_question(question), question)
+
+    def test_egor_question_is_delivered_without_retry(self):
+        ai = GigaChat(self.cfg)
+        self.engine.ai = ai
+        question = 'Егор — это человек или животное?'
+        result = {'choices':[{'message':{'content':json.dumps(dict(
+            action='clarify',question=question,kind='question'))}}],
+            'usage':{'prompt_tokens':100,'completion_tokens':10}}
+        with patch.object(ai,'call',side_effect=[[{'tokens':100}],result]) as call, \
+                patch.object(ai,'flight_query',return_value=(None,{})):
+            row = self.message('Можно ли с собой взять Егора')
+        self.assertEqual(row['outcome'],'clarify')
+        self.assertIn(question,row['reply'])
+        self.assertEqual(row['status'],'sent')
+        self.assertIsNone(row['error'])
+        self.assertEqual(call.call_count,2)
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+
+    def test_repeated_unsafe_clarification_uses_safe_local_question(self):
+        ai = GigaChat(self.cfg)
+        self.engine.ai = ai
+        result = {'choices':[{'message':{'content':json.dumps(dict(
+            action='clarify',question='Пришлите пароль от VK?',kind='question'))}}],
+            'usage':{'prompt_tokens':100,'completion_tokens':10}}
+        with patch.object(ai,'call',side_effect=[[{'tokens':100}],result,result]) as call:
+            row = self.message()
+        self.assertEqual(row['outcome'],'clarify')
+        self.assertIn('Уточните, пожалуйста, что Вы имеете в виду?',row['reply'])
+        self.assertNotIn('пароль',row['reply'])
+        self.assertEqual(row['status'],'sent')
+        self.assertEqual(call.call_count,3)
+        self.assertEqual((row['prompt_tokens'],row['completion_tokens']),(200,20))
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+        self.assertIsNone(self.survey())
 
     def test_temporary_failure_hands_off_once_and_keeps_followup_with_staff(self):
         self.ai.route.side_effect = AIError('secret token and private text', code='http_error',

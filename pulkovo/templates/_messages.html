@@ -1,5 +1,5 @@
 {% for m in messages %}{% if m.kind=='boundary' %}<div class="session-boundary" data-message-id="{{m.id}}" role="separator" aria-label="{{m.text}} · {{m.boundary_at|date}}"><span>{{m.text}}</span><small>{{m.boundary_at|date}}</small></div>{% else %}<article class="message chat-{{m.kind}}" data-message-id="{{m.id}}">
-<div class="message-meta"><strong>{{m.author}}</strong> · {{m.created_at|date}}{% if m.status %} · {{m.status|label}}{% endif %}</div>
+<div class="message-meta"><strong>{{m.author}}</strong> · {{m.created_at|date}}{% if m.status %} · {{m.status|label}}{% endif %}{% if m.vk_deleted %} · Удалено из VK{% endif %}</div>
 {% if m.text %}<p{% if m.control %} class="message-control"{% endif %}>{{m.text}}</p>{% endif %}
 {% for a in m.attachments %}{% set image_url=a.url|default('')|vk_image_url %}
 {% if image_url and a.type in ('photo','sticker') %}<figure class="attachment-preview {{'sticker-preview' if a.type=='sticker' else ''}}"><a href="{{image_url}}" target="_blank" rel="noopener noreferrer"><img src="{{image_url}}" alt="{{a.type|attachment_label}}" loading="lazy" referrerpolicy="no-referrer"></a><figcaption>{{a.type|attachment_label}}</figcaption></figure>

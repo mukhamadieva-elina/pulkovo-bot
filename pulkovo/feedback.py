@@ -5,6 +5,7 @@ import logging
 import secrets
 import time
 from .sessions import record_delivery, close_after_rating
+from .feedback_keyboard import track_prompt
 
 COOLDOWN = 24 * 60 * 60
 AUTO_INVITE_INTERVAL = 60 * 60
@@ -113,6 +114,8 @@ class Feedback:
         continued=asked and self.db.one('''SELECT 1 FROM feedback_surveys f JOIN requests r ON r.id=f.request_id
             WHERE r.session_id=? AND f.id>=? AND f.helpfulness IN ('no','more')''',(request.get('session_id'),asked['id']))
         if not asked or continued:
+            keys['inline']=False
+            keys['one_time']=True
             buttons=[{'action':{'type':'text','label':label,
                 'payload':json.dumps({'action':'feedback_open','token':token,'choice':choice})},
                 'color':'positive' if choice=='yes' else 'secondary'}
@@ -223,6 +226,7 @@ class Feedback:
                     (request['outcome'],request['reply'],request['keyboard'],now,request['id'])).rowcount:
                 record_delivery(con,request['id'],now)
                 return
+            track_prompt(con,request,now)
             con.execute("UPDATE requests SET status='sent',send_attempts=send_attempts+1,updated_at=? WHERE id=?", (now, request['id']))
             if not request['outcome'].startswith('feedback'):
                 record_delivery(con,request['id'],now)

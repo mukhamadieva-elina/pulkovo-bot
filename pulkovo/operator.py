@@ -49,6 +49,7 @@ class OperatorInbox:
             'SELECT id,status,note,topic_version,auto_close_paused,closure_reason,last_staff_reply_at FROM tickets WHERE peer_id=? ORDER BY id',
             'SELECT p.updated_at FROM conversations c LEFT JOIN vk_profiles p ON p.user_id=c.user_id WHERE c.peer_id=?',
             'SELECT id,status,updated_at FROM requests WHERE peer_id=? ORDER BY id DESC LIMIT 100',
+            'SELECT c.request_id,c.deleted_at FROM feedback_prompts c JOIN requests r ON r.id=c.request_id WHERE r.peer_id=? ORDER BY c.request_id DESC LIMIT 100',
             'SELECT id,updated_at FROM staff_replies WHERE peer_id=? ORDER BY id DESC LIMIT 100',
             'SELECT id,status,updated_at FROM operator_outbox WHERE peer_id=? ORDER BY id DESC LIMIT 100',
             'SELECT id,status,rating,rating_stars,updated_at FROM feedback_surveys WHERE peer_id=? ORDER BY id DESC LIMIT 100',
@@ -167,13 +168,14 @@ class OperatorInbox:
             bounds=' AND created_at>? AND created_at<=?'
             params+=(ticket['period_start'],end)
         rows=self.db.all('SELECT * FROM requests WHERE peer_id=?'+bounds+' ORDER BY id DESC LIMIT 100',params)
+        removed={r['request_id'] for r in self.db.all("SELECT c.request_id FROM feedback_prompts c JOIN requests r ON r.id=c.request_id WHERE r.peer_id=? AND c.deleted_at IS NOT NULL",(peer_id,))}
         for row in rows:
             attachments=json.loads(row['attachments'])
             action=control_label(row['payload'])
             if row['input_type']!='service':
                 result.append(dict(id=f"request-{row['id']}",author='Пассажир',kind='user',text=row['text'] or action or ('' if attachments else 'Текст не сохранён'),control=bool(action and not row['text']),attachments=attachments,created_at=row['vk_date'] or row['created_at'],status='',cmid=row['vk_cmid']))
             if row['reply'] and row['status']=='sent' and row['updated_at']<=end:
-                result.append(dict(id=f"bot-{row['id']}",author='Бот',kind='bot',text=display_reply(row['reply'],row['keyboard']),attachments=[],created_at=row['updated_at'],status='sent',cmid=0))
+                result.append(dict(id=f"bot-{row['id']}",author='Бот',kind='bot',text=display_reply(row['reply'],row['keyboard']),attachments=[],created_at=row['updated_at'],status='sent',cmid=0,vk_deleted=row['id'] in removed))
         for row in self.db.all('SELECT * FROM staff_replies WHERE peer_id=?'+bounds+' ORDER BY created_at DESC LIMIT 100',params):
             attachments=json.loads(row['attachments'])
             result.append(dict(id=f"staff-{row['id']}",author=row['staff_name'] or 'Сотрудник в VK',kind='staff',text=row['text'] or ('' if attachments else 'Ответ сотрудника — содержание доступно в VK'),attachments=attachments,created_at=row['created_at'],status='sent',cmid=row['vk_cmid']))

@@ -540,6 +540,7 @@ class Database:
         self.execute("UPDATE operator_outbox SET text='' WHERE created_at<? AND status IN ('sent','cancelled')",(cutoff,))
         self.execute('DELETE FROM protection_buckets WHERE updated_at<?',(cutoff,))
         self.execute('DELETE FROM protection_events WHERE last_at<?',(cutoff,))
+        self.execute('DELETE FROM vk_incoming_checkpoints WHERE checked_at<?',(cutoff,))
 
     @contextlib.contextmanager
     def bot_lock(self, *, stop_on_disconnect=False):

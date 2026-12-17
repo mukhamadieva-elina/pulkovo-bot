@@ -57,6 +57,8 @@ class CompletionFeedbackTests(FeedbackFixture):
         self.assertTrue(all(a['type']=='open_link' for a in actions))
         self.engine.deliver(self.transport)
         keys=json.loads(self.transport.send.call_args.args[2])
+        self.assertFalse(keys['inline'])
+        self.assertTrue(keys['one_time'])
         self.assertEqual([[b['action']['label'] for b in row] for row in keys['buttons']],[['Да','Нет'],['Есть еще вопрос']])
         self.assertTrue(all(b['action']['type']=='text' for row in keys['buttons'] for b in row))
 
@@ -185,7 +187,7 @@ class CompletionFeedbackTests(FeedbackFixture):
         first=self.message()
         row=self.message('Есть еще вопрос',payload=self.button(first,'Есть еще вопрос'))
         self.assertEqual(row['outcome'],'feedback_confirmation_more')
-        self.assertIn('следующий вопрос',row['reply'])
+        self.assertEqual(row['reply'],'Чем еще могу помочь?')
         self.assertEqual(self.survey()['helpfulness'],'more')
         self.assertFalse(self.service.deliver(self.transport,self.engine))
         self.assertIsNone(self.survey()['rating_stars'])

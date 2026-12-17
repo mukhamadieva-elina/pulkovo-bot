@@ -82,16 +82,18 @@ class PassengerRegressions(FeedbackFixture):
         self.message();survey=self.survey()
         ident=self.engine.receive(11,11,'sticker','',[{'type':'sticker'}])
         self.engine.process(self.engine.claim())
-        self.assertEqual(self.db.one('SELECT outcome FROM requests WHERE id=?',(ident,))['outcome'],'reaction')
+        row=self.db.one('SELECT * FROM requests WHERE id=?',(ident,))
+        self.assertEqual(row['outcome'],'attachment_help')
+        self.assertEqual(row['reply'],'Чем могу Вам помочь?')
         self.assertFalse(self.db.conversation(11)['human_mode'])
         self.assertEqual(self.survey()['id'],survey['id'])
         self.assertEqual(self.survey()['status'],'pending')
 
-    def test_voice_requests_text_without_staff(self):
+    def test_voice_asks_how_to_help_without_staff(self):
         ident=self.engine.receive(11,11,'voice','',[{'type':'audio_message'}])
         self.engine.process(self.engine.claim())
         row=self.db.one('SELECT * FROM requests WHERE id=?',(ident,))
-        self.assertEqual(row['outcome'],'attachment_help');self.assertIn('текстом',row['reply'])
+        self.assertEqual(row['outcome'],'attachment_help');self.assertEqual(row['reply'],'Чем могу Вам помочь?')
         self.assertFalse(self.db.conversation(11)['human_mode']);self.ai.route.assert_not_called()
 
     def test_bare_photo_always_asks_before_upload_even_with_history(self):
@@ -126,6 +128,7 @@ class PassengerRegressions(FeedbackFixture):
         self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
         self.assertFalse(self.db.conversation(11)['human_mode'])
         self.ai.route.assert_not_called()
+
         self.message('/оператор')
         ticket=self.db.one('SELECT * FROM tickets WHERE peer_id=11')
         row=self.message('Ребенок пропал, помогите')
@@ -134,6 +137,27 @@ class PassengerRegressions(FeedbackFixture):
         self.assertTrue(self.db.conversation(11)['human_mode'])
         self.assertEqual(len(self.db.all('SELECT * FROM tickets')),1)
         self.assertEqual(self.db.one('SELECT * FROM tickets WHERE peer_id=11')['id'],ticket['id'])
+
+    def test_audio_and_video_receive_local_prompt_without_ai(self):
+        for kind in ('audio','video','video_message'):
+            with self.subTest(kind=kind):
+                ident=self.engine.receive(11,11,'media-'+kind,'',[{'type':kind}])
+                self.engine.process(self.engine.claim())
+                row=self.db.one('SELECT * FROM requests WHERE id=?',(ident,))
+                self.assertEqual(row['reply'],'Чем могу Вам помочь?')
+                self.engine.deliver(self.transport)
+        self.ai.route.assert_not_called()
+        self.ai.describe_image.assert_not_called()
+        self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
+
+    def test_question_with_video_uses_caption_without_processing_video(self):
+        self.ai.route.return_value=self.selected([self.card])
+        ident=self.engine.receive(11,11,'caption-video','Где парковка?',[{'type':'video'}])
+        self.engine.process(self.engine.claim())
+        row=self.db.one('SELECT * FROM requests WHERE id=?',(ident,))
+        self.assertEqual(row['outcome'],'answer')
+        self.assertIn('Парковка у терминала.',row['reply'])
+        self.ai.describe_image.assert_not_called()
 
     def test_child_guidance_leaves_bot_available_without_rating(self):
         row=self.message('Потеряла ребенка в аэропорту')

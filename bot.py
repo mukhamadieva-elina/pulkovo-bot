@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -16,7 +17,7 @@ from pulkovo.db import Database
 from pulkovo.engine import Engine
 from pulkovo.vk_staff import StaffReplySync
 from pulkovo.operator import OperatorInbox
-from pulkovo.attachments import normalize_attachments
+from pulkovo.vk_incoming import IncomingSync, POLL_INTERVAL, receive_message
 from pulkovo.profiles import ProfileSync
 from pulkovo.feedback import Feedback
 from pulkovo.sessions import expire_sessions
@@ -34,11 +35,33 @@ def vk_session(config):
 
 
 class VKTransport:
-    def __init__(self, config):
+    def __init__(self, config, db=None):
         self.api = vk_session(config).get_api()
+        self.db=db
 
     def send(self, peer_id, text, keyboard, random_id):
-        return self.api.messages.send(peer_id=peer_id,message=text,keyboard=keyboard,random_id=random_id,payload=json.dumps({'pulkovo_bot':random_id}))
+        old=self.db.all('''SELECT c.request_id FROM feedback_prompts c JOIN requests r ON r.id=c.request_id
+            WHERE r.peer_id=? AND r.random_id!=? AND c.keyboard_cleared_at IS NULL''',(peer_id,random_id)) if self.db else []
+        inline=json.loads(keyboard).get('inline',False)
+        clear=bool(old) and inline
+        outgoing=json.dumps({'one_time':True,'buttons':[]}) if clear else keyboard
+        ident=self.api.messages.send(peer_id=peer_id,message=text,keyboard=outgoing,random_id=random_id,payload=json.dumps({'pulkovo_bot':random_id}))
+        if clear:
+            # Clear the reply keyboard with the answer itself, then restore its inline links.
+            # Retrying uses the same random_id and edits that same message.
+            try:
+                if type(ident) is not int or ident<=0:
+                    raise RuntimeError('VK did not return a message ID for keyboard update')
+                if self.api.messages.edit(peer_id=peer_id,message_id=ident,message=text,keyboard=keyboard)!=1:
+                    raise RuntimeError('VK did not confirm keyboard update')
+            except Exception:
+                # The answer is already delivered; links remain clickable in its text.
+                # A decorative keyboard failure must never re-send it or create a ticket.
+                logging.warning('Ответ отправлен, но не удалось добавить inline-кнопки после очистки клавиатуры.')
+        for row in old:
+            self.db.execute('UPDATE feedback_prompts SET keyboard_cleared_at=? WHERE request_id=?',
+                            (time.time(),row['request_id']))
+        return ident
 
     def mark_human(self, peer_id):
         try:
@@ -80,7 +103,7 @@ def run_workers(config, db):
 
     def worker():
         engine = Engine(db,GigaChat(config),config)
-        transport = VKTransport(config)
+        transport = VKTransport(config,db)
         while not stop.is_set():
             try:
                 if engine.deliver(transport):
@@ -95,6 +118,17 @@ def run_workers(config, db):
                 stop.wait(2)
 
     ingress = Engine(db,None,config)
+
+    def sync_incoming():
+        sync = IncomingSync(db, ingress, vk_session(config).get_api())
+        while not stop.is_set():
+            try:
+                sync.sync_recent(stop)
+            except Exception:
+                logging.warning('Ошибка сверки входящих сообщений VK; повтор через 30 секунд.')
+            stop.wait(POLL_INTERVAL)
+
+    threading.Thread(target=sync_incoming,name='vk-incoming-sync',daemon=True).start()
 
     def sync_marks():
         sync = ConversationMarkSync(db,vk_session(config).get_api(),config.group_id)
@@ -145,7 +179,7 @@ def run_workers(config, db):
 
     def feedback_worker():
         feedback=Feedback(db)
-        transport=VKTransport(config)
+        transport=VKTransport(config,db)
         while not stop.is_set():
             try:
                 feedback.sync_votes(transport.api,ingress,stop=stop)
@@ -175,9 +209,7 @@ def run_workers(config, db):
                         if event.type == VkBotEventType.MESSAGE_REPLY:
                             staff_events.receive(message)
                             continue
-                        attachments = normalize_attachments(message.get('attachments',[]))
-                        key = f"{config.group_id}:{message['peer_id']}:{message.get('conversation_message_id') or message['id']}"
-                        ingress.receive(message["peer_id"],message["from_id"],key,message.get("text",""),attachments,message.get("payload"),vk_cmid=int(message.get('conversation_message_id') or 0),vk_date=int(message.get('date') or 0))
+                        receive_message(ingress, message)
                 except (requests.RequestException,vk_api.exceptions.VkApiError):
                     logging.warning("Соединение с VK прервано. Повтор через 5 секунд.")
                     stop.wait(5)

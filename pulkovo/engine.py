@@ -14,6 +14,8 @@ from .keyboards import reply_keyboard
 from .moderation import COURTESY_TEXT, analyze, protect_decision
 from .diagnostics import record_processing_error
 from .passenger_intents import wants_staff, emergency, emergency_reply
+from .feedback_keyboard import track_prompt
+from .dialogue_rules import is_emoji_only
 
 
 def keyboard(buttons):
@@ -273,13 +275,17 @@ class Engine:
                             generation=conversation['generation'])
                         return
             attachments = json.loads(request['attachments'])
+            if not attachments and is_emoji_only(request['text']):
+                self.prepare(request,'reaction','Чем могу Вам помочь?',reason='emoji_without_question',generation=conversation['generation'])
+                return
             if not attachments and request['text'].strip():
                 attachments = self.db.pending_photo(request, conversation['generation'])
-            # A sticker is conversational decoration, never a request for staff.
-            attachments=[a for a in attachments if a.get('type')!='sticker']
-            if not attachments and not request['text'].strip() and json.loads(request['attachments']):
-                self.prepare(request,'reaction',reason='sticker')
+            conversational_media={'sticker','audio_message','audio','video','video_message'}
+            if attachments and not request['text'].strip() and all(a.get('type') in conversational_media for a in attachments):
+                self.prepare(request,'attachment_help','Чем могу Вам помочь?',reason='media_without_question',generation=conversation['generation'])
                 return
+            # A caption remains a question; unsupported media is never sent to the model.
+            attachments=[a for a in attachments if a.get('type') not in conversational_media]
             if len(attachments)>3 or any(a.get('type')!='photo' for a in attachments):
                 self.prepare(request,'attachment_help','Пока я могу прочитать текст и фотографии. Напишите Ваш вопрос текстом или отправьте до трех фотографий.',reason='unsupported_attachment',generation=conversation['generation'])
                 return
@@ -515,6 +521,9 @@ class Engine:
                     return True
                 if result=='retry':
                     raise RuntimeError('Confirmation preflight unavailable')
+                with self.db.connect() as con:
+                    con.lock_writes()
+                    track_prompt(con,request,time.time())
             if request.get('flight_valid_until') and time.time() >= request['flight_valid_until']:
                 # A queued/retried VK message must refresh operational data before sending.
                 self.db.execute("UPDATE requests SET status='pending',reply=NULL,reason='flight_refresh',flight_valid_until=NULL WHERE id=? AND status='sending'", (request['id'],))
