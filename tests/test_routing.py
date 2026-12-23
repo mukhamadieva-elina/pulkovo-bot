@@ -117,7 +117,7 @@ class RoutingTests(unittest.TestCase):
         ai=GigaChat(self.cfg);card=self.db.cards()[0];card['rendered_answer']=self.db.render_answer(card)
         for reason in ('requires_staff','unresolved'):
             result={'choices':[{'message':{'content':json.dumps(self.decision('handoff',handoff_reason=reason))}}]}
-            with patch.object(ai,'call',side_effect=[[{'tokens':100}],result]) as call:
+            with patch.object(ai,'call',return_value=result) as call:
                 self.assertEqual(ai.route('Нужна помощь',[card])['handoff_reason'],reason)
                 context=json.loads(call.call_args.kwargs['json']['messages'][1]['content'])
                 self.assertEqual(context['cards'][0]['action'],'answer')
@@ -128,11 +128,11 @@ class RoutingTests(unittest.TestCase):
         for changes in ({'answer_quote':'Такого утверждения нет в утвержденном ответе.'},{'card_id':999},{'card_title':None,'answer_quote':None},{'answer_scope':None},{'answer_scope':'maybe'}):
             invalid=correct|changes
             def result(value):return {'choices':[{'message':{'content':json.dumps(value)}}],'usage':{'prompt_tokens':100,'completion_tokens':20}}
-            with patch.object(ai,'call',side_effect=[[{'tokens':100}],result(invalid),result(correct)]) as call:
+            with patch.object(ai,'call',side_effect=[result(invalid),result(correct)]) as call:
                 selected=ai.route('Где сесть?',[card])
             self.assertEqual(selected['card_id'],self.card)
             self.assertEqual(selected['usage'],{'prompt_tokens':200,'completion_tokens':40})
-            self.assertEqual(call.call_count,3)
+            self.assertEqual(call.call_count,2)
 
     def test_long_exact_quote_is_not_a_reason_to_handoff(self):
         card=self.db.cards()[0]
@@ -152,9 +152,9 @@ class RoutingTests(unittest.TestCase):
     def test_invalid_response_twice_is_bounded(self):
         ai=GigaChat(self.cfg)
         invalid={'choices':[{'message':{'content':'not JSON'}}]}
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],invalid,invalid]) as call:
+        with patch.object(ai,'call',side_effect=[invalid,invalid]) as call:
             with self.assertRaises(AIError):ai.route('Вопрос',[])
-        self.assertEqual(call.call_count,3)
+        self.assertEqual(call.call_count,2)
 
     def test_request_intent_label_does_not_mask_real_staff_action(self):
         decision=self.decision('handoff',handoff_reason='requires_staff')|{'kind':'request'}
@@ -237,10 +237,10 @@ class RoutingTests(unittest.TestCase):
         ai=GigaChat(self.cfg);card=self.db.cards()[0];card['rendered_answer']=self.db.render_answer(card)
         decision=self.decision(answer_scope='general')|{'card_title':card['title'],'answer_quote':card['rendered_answer']}
         response={'choices':[{'message':{'content':json.dumps(decision)}}]}
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],response]) as call:
+        with patch.object(ai,'call',return_value=response) as call:
             result=ai.route('Где отдохнуть с маленьким ребенком?',[card])
         self.assertEqual(result['answer_scope'],'general')
-        self.assertEqual(call.call_count,2)  # Token count and one completion.
+        call.assert_called_once()
 
     def test_narrow_statement_cannot_be_relabelled_as_general_guidance(self):
         card=self.db.cards()[0];card['rendered_answer']='Бритвенные станки не запрещены к провозу в ручной клади.'
@@ -256,13 +256,13 @@ class RoutingTests(unittest.TestCase):
             validate_decision(json.dumps(decision),[card])
         self.assertEqual(validate_decision(json.dumps(decision|{'answer_scope':'exact'}),[card])['answer_scope'],'exact')
 
-    def test_followup_is_sent_as_conversation_turns_and_counted_in_token_budget(self):
+    def test_followup_is_sent_as_conversation_turns(self):
         self.general_card()
         ai=GigaChat(self.cfg);card=self.db.cards()[0];card['rendered_answer']=self.db.render_answer(card)
         decision=self.decision(answer_scope='general')|{'card_title':card['title'],'answer_quote':card['rendered_answer']}
         response={'choices':[{'message':{'content':json.dumps(decision)}}]}
         history=[{'text':'Можно взять бритвенный станок в ручную кладь?','reply':'Бритвенные станки не запрещены.'}]
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],response]) as call:
+        with patch.object(ai,'call',return_value=response) as call:
             ai.route('А фен можно?',[card],history)
         messages=call.call_args.kwargs['json']['messages']
         self.assertEqual([m['role'] for m in messages],['system','user','assistant','user'])
@@ -271,7 +271,6 @@ class RoutingTests(unittest.TestCase):
         context=json.loads(messages[-1]['content'])
         self.assertEqual(context['question'],'А фен можно?')
         self.assertNotIn('recent_dialogue',context)
-        self.assertEqual(call.call_args_list[0].kwargs['json']['input'],[m['content'] for m in messages])
 
 
 class ComplaintImportMigrationTests(unittest.TestCase):

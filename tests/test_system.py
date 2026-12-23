@@ -615,16 +615,26 @@ class SystemTests(unittest.TestCase):
     def test_ai_validates_card_id(self):
         ai=GigaChat(self.cfg)
         bad={"action":"answer","card_id":999,"question":"","kind":"question","tone":"neutral"}
-        with patch.object(ai,"call",side_effect=[[{"tokens":10},{"tokens":30}],{"choices":[{"message":{"content":json.dumps(bad)}}]},{"choices":[{"message":{"content":json.dumps(bad)}}]}]):
+        with patch.object(ai,"call",side_effect=[{"choices":[{"message":{"content":json.dumps(bad)}}]},{"choices":[{"message":{"content":json.dumps(bad)}}]}]):
             with self.assertRaises(AIError):
                 ai.route("q",[{"id":1,"topic":"Тема","title":"Вопрос","rendered_answer":"Ответ","conditions":""}])
 
-    def test_context_limit_stops_generation(self):
-        ai=GigaChat(self.cfg)
-        with patch.object(ai,"call",return_value=[{"tokens":23000}]) as call:
-            with self.assertRaises(AIError):
-                ai.route("q",[])
-            self.assertEqual(call.call_count,1)
+    def test_large_prompt_goes_directly_to_completion_and_records_usage(self):
+        ai = GigaChat(self.cfg)
+        history = [{'text': 'Предыдущий вопрос', 'reply': 'Справочная информация. ' * 12000}]
+        response = {
+            'choices': [{'message': {'content': json.dumps({
+                'action': 'clarify', 'kind': 'question', 'question': 'Вы имеете в виду багаж?',
+            })}}],
+            'usage': {'prompt_tokens': 23000, 'completion_tokens': 20},
+        }
+        with patch.object(ai, 'call', return_value=response) as call:
+            decision = ai.route('Куда обратиться?', [], history)
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[:2], ('POST', '/chat/completions'))
+        self.assertEqual(call.call_args.kwargs['json']['messages'][2]['content'], history[0]['reply'])
+        self.assertEqual(decision['action'], 'clarify')
+        self.assertEqual(decision['usage'], response['usage'])
 
     def test_keyboard_is_cleared_but_commands_work(self):
         self.accept()

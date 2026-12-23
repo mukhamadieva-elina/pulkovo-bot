@@ -212,18 +212,18 @@ class GigaChat:
                     self._expires = 0
                     continue
                 if response.status_code not in (200,201,204):
-                    if response.status_code in (502,503,504) and attempt == 0 and path in ('/tokens/count','/chat/completions'):
+                    if response.status_code in (502,503,504) and attempt == 0 and path == '/chat/completions':
                         time.sleep(0.5)
                         continue
                     raise AIError(f"GigaChat {path}: HTTP {response.status_code}",
-                        code='http_error', stage={'/tokens/count':'token_count','/chat/completions':'completion','/files':'image_upload'}.get(path,'api'),
+                        code='http_error', stage={'/chat/completions':'completion','/files':'image_upload'}.get(path,'api'),
                         http_status=response.status_code,
                         retryable=response.status_code in (408,429,500,502,503,504))
                 return response.json() if response.content else {}
             except (requests.RequestException, ValueError) as exc:
                 raise AIError("Ошибка сети или формата ответа GigaChat",
                     code='network_error' if isinstance(exc,requests.RequestException) else 'invalid_response',
-                    stage={'/tokens/count':'token_count','/chat/completions':'completion','/files':'image_upload'}.get(path,'api'),
+                    stage={'/chat/completions':'completion','/files':'image_upload'}.get(path,'api'),
                     retryable=True) from None
         raise AIError("Не удалось обновить токен")
 
@@ -268,12 +268,6 @@ class GigaChat:
             messages.append({'role':'user','content':json.dumps({'question':turn['text'],'image_descriptions':turn.get('image_descriptions',[])},ensure_ascii=False)})
             messages.append({'role':'assistant','content':turn.get('reply') or 'Ожидается уточнение вопроса.'})
         messages.append({'role':'user','content':user_content})
-        counted = self.call("POST", "/tokens/count", guard, json={"model":self.config.gigachat_model,"input":[m['content'] for m in messages]})
-        # API возвращает массив объектов с tokens; при неизвестном формате не шлём большой запрос.
-        if not isinstance(counted, list) or not all(isinstance(x,dict) and isinstance(x.get("tokens"),int) for x in counted):
-            raise AIError("Неожиданный формат подсчёта токенов", code='invalid_response', stage='token_count', retryable=True)
-        if sum(item["tokens"] for item in counted) > 22000:
-            raise AIError("Каталог превышает бюджет контекста: выберите поиск или сократите карточки", code='context_budget', stage='token_count')
         usage={'prompt_tokens':0,'completion_tokens':0}
         for attempt in range(2):
             try:

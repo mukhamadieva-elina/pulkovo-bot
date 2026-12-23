@@ -127,7 +127,7 @@ class ThanksTests(unittest.TestCase):
         for kind,valid in [('thanks',True),('question',False)]:
             decision['kind']=kind
             payload={'choices':[{'message':{'content':json.dumps(decision)}}]}
-            with patch.object(ai,'call',side_effect=[[{'tokens':10}],payload,payload]):
+            with patch.object(ai,'call',side_effect=[payload,payload]):
                 if valid:self.assertEqual(ai.route('От души',[])['action'],'acknowledge')
                 else:
                     with self.assertRaises(AIError):ai.route('От души',[])

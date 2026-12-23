@@ -80,14 +80,14 @@ class ProcessingErrorTests(FeedbackFixture):
         result = {'choices':[{'message':{'content':json.dumps(dict(
             action='clarify',question=question,kind='question'))}}],
             'usage':{'prompt_tokens':100,'completion_tokens':10}}
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],result]) as call, \
+        with patch.object(ai,'call',return_value=result) as call, \
                 patch.object(ai,'flight_query',return_value=(None,{})):
             row = self.message('Можно ли с собой взять Егора')
         self.assertEqual(row['outcome'],'clarify')
         self.assertIn(question,row['reply'])
         self.assertEqual(row['status'],'sent')
         self.assertIsNone(row['error'])
-        self.assertEqual(call.call_count,2)
+        call.assert_called_once()
         self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
 
     def test_repeated_unsafe_clarification_uses_safe_local_question(self):
@@ -96,13 +96,13 @@ class ProcessingErrorTests(FeedbackFixture):
         result = {'choices':[{'message':{'content':json.dumps(dict(
             action='clarify',question='Пришлите пароль от VK?',kind='question'))}}],
             'usage':{'prompt_tokens':100,'completion_tokens':10}}
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],result,result]) as call:
+        with patch.object(ai,'call',side_effect=[result,result]) as call:
             row = self.message()
         self.assertEqual(row['outcome'],'clarify')
         self.assertIn('Уточните, пожалуйста, что Вы имеете в виду?',row['reply'])
         self.assertNotIn('пароль',row['reply'])
         self.assertEqual(row['status'],'sent')
-        self.assertEqual(call.call_count,3)
+        self.assertEqual(call.call_count,2)
         self.assertEqual((row['prompt_tokens'],row['completion_tokens']),(200,20))
         self.assertEqual(self.db.all('SELECT * FROM tickets'),[])
         self.assertIsNone(self.survey())
@@ -168,10 +168,10 @@ class ProcessingErrorTests(FeedbackFixture):
                    'usage':{'prompt_tokens':100,'completion_tokens':10}}
         ai = GigaChat(self.cfg)
         self.engine.ai = ai
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],invalid,invalid]) as call, \
+        with patch.object(ai,'call',side_effect=[invalid,invalid]) as call, \
                 self.assertLogs('pulkovo.diagnostics',level='ERROR'):
             row = self.message()
-        self.assertEqual(call.call_count,3)
+        self.assertEqual(call.call_count,2)
         self.assertEqual(row['outcome'],'handoff')
         self.assertEqual((row['prompt_tokens'],row['completion_tokens']),(200,20))
         self.assertEqual(json.loads(row['error'])['ai_code'],'invalid_decision')

@@ -80,7 +80,7 @@ class FragmentValidationTests(unittest.TestCase):
 
     def route(self, verification, source=None):
         c=source or card();ai=GigaChat(Config('postgresql://localhost/unused'))
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],result(decision(c)),verification]) as call:
+        with patch.object(ai,'call',side_effect=[result(decision(c)),verification]) as call:
             d=ai.route('За сколько заканчивается регистрация?',[c])
         return c,d,call
 
@@ -109,7 +109,7 @@ class FragmentValidationTests(unittest.TestCase):
         c=card();wrong=card()|{'id':13,'rendered_answer':'Здравствуйте! Зарегистрируйтесь на сайте авиакомпании.'}
         first=decision(wrong);second=decision(c)
         ai=GigaChat(Config('postgresql://localhost/unused'))
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],result(first),
+        with patch.object(ai,'call',side_effect=[result(first),
                 result({'approved_card_ids':[],'irrelevant_card_ids':[13]}),result(second),
                 result({'approved_card_ids':[14],'irrelevant_card_ids':[]})]):
             d=ai.route('Когда заканчивается регистрация?',[wrong,c])
@@ -120,9 +120,9 @@ class FragmentValidationTests(unittest.TestCase):
     def test_whole_card_selection_does_not_add_verification_call(self):
         c=card();d=decision(c);d['answers'][0].pop('fragment_ids')
         ai=GigaChat(Config('postgresql://localhost/unused'))
-        with patch.object(ai,'call',side_effect=[[{'tokens':100}],result(d)]) as call:
+        with patch.object(ai,'call',return_value=result(d)) as call:
             routed=ai.route('Расскажите о пересадке',[c])
-        self.assertEqual(call.call_count,2)
+        call.assert_called_once()
         self.assertEqual(combined_reply([c],routed['answers']),ANSWER)
 
 
