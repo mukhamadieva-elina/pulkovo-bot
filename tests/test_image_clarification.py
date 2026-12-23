@@ -56,6 +56,44 @@ class ImageClarificationTests(unittest.TestCase):
         self.assertFalse(self.db.conversation(11)['human_mode'])
         self.assertEqual(json.loads(row['image_descriptions']),[])
 
+    def test_vk_placeholders_leave_photo_for_the_next_question(self):
+        row=self.process('\ufffc \ufffc',self.photo)
+        self.assertEqual(row['input_type'],'image')
+        self.assertEqual(row['text'],'')
+        self.assertEqual(row['outcome'],'clarify')
+        self.assertEqual(row['reason'],'awaiting_photo_question')
+        self.assertEqual(row['reply'],self.db.setting('session_intro')+'\n\nКакой вопрос Вас интересует?')
+        self.download.assert_not_called()
+        self.assertEqual(self.ai.mock_calls,[])
+
+        self.engine.deliver(self.transport)
+        question='Где можно сесть?'
+        row=self.process(question)
+        self.assertEqual(self.download.call_args.args[0],self.photo[0]['url'])
+        self.assertEqual(self.ai.describe_image.call_args.args[:2],(b'image',question))
+        self.assertEqual(row['outcome'],'answer')
+
+    def test_invisible_photo_caption_is_empty(self):
+        row=self.process('\ufeff\u200b \u200c\u200d\u00a0\u2060\ufe0f\n',self.photo)
+        self.assertEqual(row['input_type'],'image')
+        self.assertEqual(row['reason'],'awaiting_photo_question')
+        self.download.assert_not_called()
+        self.assertEqual(self.ai.mock_calls,[])
+
+    def test_vk_placeholders_preserve_caption_and_joined_emoji(self):
+        caption='Где можно сесть?\n👩🏽‍✈️'
+        row=self.process('\ufffc\u200b '+caption+' \ufffc',self.photo)
+        self.assertEqual(row['input_type'],'mixed')
+        self.assertEqual(row['text'],caption)
+        self.assertEqual(self.ai.describe_image.call_args.args[1],caption)
+
+    def test_vk_placeholders_are_removed_before_operator_command(self):
+        row=self.process('\ufffc\ufeff /оператор\u200b\ufffc',self.photo)
+        self.assertEqual(row['outcome'],'handoff')
+        self.assertEqual(row['reason'],'user_requested_operator')
+        self.download.assert_not_called()
+        self.assertEqual(self.ai.mock_calls,[])
+
     def test_followup_keeps_image_description_in_search_and_model_context(self):
         self.process(attachments=self.photo)
         self.engine.deliver(self.transport)

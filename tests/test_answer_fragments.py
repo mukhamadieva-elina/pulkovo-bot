@@ -31,6 +31,43 @@ def result(value):
 
 
 class FragmentValidationTests(unittest.TestCase):
+    def test_ids_only_keep_local_fragment_binding_and_context_check(self):
+        c = card()
+        ai = GigaChat(Config('postgresql://localhost/unused'))
+        pick = {'action':'answer', 'answers':[{'card_id':c['id'], 'fragment_ids':[2]}]}
+        with patch.object(ai,'call',side_effect=[result(pick),result({'approved_card_ids':[c['id']]})]) as call:
+            d = ai.route('За сколько заканчивается регистрация?', [c])
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(d['answers'][0]['evidence_id'], evidence_id(c))
+        self.assertEqual(combined_reply([c],d['answers']),answer_fragments(ANSWER)[1]['text'])
+        with self.assertRaises(ValueError):
+            combined_reply([c | {'rendered_answer':ANSWER.replace('40','50')}], d['answers'])
+
+    def test_retry_uses_only_relevant_cards_and_preserves_history_and_usage(self):
+        cards = [card() | {'id':i,'title':'Багаж','rendered_answer':'Условия провоза вещей.'} for i in range(1,13)]
+        cards.append(card())
+        ai = GigaChat(Config('postgresql://localhost/unused'))
+        history = [{'text':'Я лечу завтра','reply':'Чем могу помочь?'}]
+        invalid = result({'action':'answer','answers':[{'card_id':999}]})
+        valid = result({'action':'answer','answers':[{'card_id':14}]})
+        with patch.object(ai,'call',side_effect=[invalid,valid]) as call:
+            d = ai.route('Когда заканчивается регистрация?', cards, history)
+        self.assertEqual(d['card_id'],14)
+        self.assertEqual(d['usage'],{'prompt_tokens':200,'completion_tokens':20})
+        retry = call.call_args.kwargs['json']['messages']
+        self.assertEqual(retry[2]['content'], history[0]['reply'])
+        context = json.loads(retry[-1]['content'])
+        self.assertEqual(context['question'],'Когда заканчивается регистрация?')
+        self.assertEqual([c['id'] for c in context['cards']], [14])
+        self.assertNotIn('Условия провоза вещей.', json.dumps(retry,ensure_ascii=False))
+
+        # A real ID outside the retry catalogue cannot be selected by guessing.
+        with patch.object(ai,'call',side_effect=[invalid,result({'action':'answer','answers':[{'card_id':1}]})]) as call:
+            with self.assertRaises(AIError) as caught:
+                ai.route('Когда заканчивается регистрация?', cards)
+        self.assertEqual(call.call_count,2)
+        self.assertEqual(caught.exception.code,'invalid_decision')
+
     def test_search_hints_find_fact_in_answer_despite_unrelated_title(self):
         other=card()|{'id':13,'title':'Регистрация на рейс','rendered_answer':'Зарегистрироваться на рейс можно онлайн. Регистрация производится на третьем этаже.'}
         found=relevant_fragments('За сколько заканчивается регистрация на рейс?',[other,card()])

@@ -41,6 +41,13 @@ class Engine:
             return None
         if self.db.one("SELECT id FROM requests WHERE event_key=?",(event_key,)):
             return None
+        if attachments:
+            # VK вставляет U+FFFC вместо вложений. Убираем невидимые символы
+            # только по краям подписи, чтобы сохранить составные эмодзи.
+            padding = ' \t\r\n\u00a0\u200b\u200c\u200d\u200e\u200f\u2060\ufeff'
+            text = text.replace('\ufffc', '').strip(padding)
+            if all(char.isspace() or char in padding + '\ufe0e\ufe0f' for char in text):
+                text = ''
         try:
             control = json.loads(payload) if isinstance(payload,str) and len(payload)<=4096 else payload if isinstance(payload,dict) else {}
             if not isinstance(control,dict):
@@ -432,6 +439,12 @@ class Engine:
                     usage[key] += int(exc.usage.get(key,0))
             if generation is not None and (not self.db.allowed(peer,generation) or not consent_configured(self.db.settings())):
                 self.prepare(request,'cancelled',reason='consent_or_dialogue_changed',usage=usage)
+            elif (stage in ('image_download','image_description','photo_clarification')
+                  and isinstance(exc,AIError) and exc.retryable
+                  and conversation['clarification_count'] < int(settings['max_clarifications'])):
+                self.db.execute('UPDATE conversations SET clarification_count=clarification_count+1 WHERE peer_id=?',(peer,))
+                self.prepare(request,'clarify','Не удалось разобрать фото. Опишите, пожалуйста, что на нем.',
+                             reason='photo_unavailable',generation=generation,usage=usage)
             else:
                 reason = "ai_temporarily_unavailable" if isinstance(exc, AIError) and exc.retryable else "processing_error"
                 self.to_human(request, reason, usage=usage)

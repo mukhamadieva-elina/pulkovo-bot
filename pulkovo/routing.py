@@ -1,5 +1,6 @@
 """Routing decisions shared by VK processing and the admin preview."""
 
+import json
 import re
 import math
 from collections import Counter
@@ -77,11 +78,81 @@ def answer_fragments(answer):
 
 def relevant_fragments(question, cards, limit=8):
     """Navigation hints from answer bodies, not authority to send an answer."""
+    rows=[dict(card_id=c['id'],fragment_id=f['id'],text=f['text'])
+          for c in cards for f in answer_fragments(c['rendered_answer'])]
+    return _rank_matches(question, rows, limit)
+
+
+def retry_cards(question, cards, limit=8):
+    """Narrow a failed selection by question and answer content, never by topic alone."""
+    if len(cards) <= limit:
+        return cards
+    rows = []
+    for card in cards:
+        variants = json.loads(card.get('question_variants', '[]'))
+        text = ' '.join([card['title'], *variants, without_opening_greeting(card['rendered_answer'])])
+        rows.append({'card':card, 'text':text})
+    matches = _rank_matches(without_opening_greeting(question), rows, limit)
+    # Short follow-ups may have no useful words in common with the catalogue.
+    return [row['card'] for row in matches] or cards
+
+
+def _plain(text):
+    text = without_opening_greeting(text).casefold().replace('ё','е')
+    return ' '.join(re.findall(r'[а-яa-z0-9]+', text))
+
+
+def _liquids_question(question, descriptions):
+    """A bare cabin question needs a clearly identified item, not just a volume."""
+    if not re.search(r'\bручн(?:ую|ой|ая) клад[ьи]\b', question):
+        return False
+    item = r'\b(?:шампун[ьяюеи]|шампунем|shampoo(?:ing)?|жидкост[ьи]|гель для душа)\b'
+    details = ' '.join([question, *descriptions])
+    if len(descriptions) > 1 or re.search(
+            r'\b(?:сух\w*|dry|аэрозол\w*|спре[йя]|лекарств\w*|медицин\w*|детск\w*|'
+            r'питан\w*|алкогол\w*|duty|таблет\w*|баллон\w*)\b', details, re.I):
+        return False
+    if not re.search(item, details, re.I):
+        return False
+    # Do not let the label of an incidental object override a different caption.
+    remaining = re.sub(item, '', question)
+    remaining = re.sub(r'\b(?:можно|ли|могу|я|нам|мне|это|этот|такой|его|в|с|собой|'
+                       r'взять|брать|провозить|перевозить|провезти|перевезти|брать|везти|'
+                       r'ручную|ручной|ручная|кладь|клади|флакон|бутылку|объемом|мл|ml|[0-9]+)\b', '', remaining)
+    return not remaining.strip()
+
+
+def fallback_card(text, cards, descriptions=()):
+    """Only recover a unique, unconditional answer. Search rank alone cannot authorize it."""
+    question = _plain(text)
+    if not question or text.count('?') > 1:
+        return None
+    matches = [c for c in cards if not descriptions and question in {
+        _plain(v) for v in [c['title'], *json.loads(c.get('question_variants','[]'))]}]
+    if not matches and _liquids_question(question, descriptions):
+        matches = [c for c in cards if re.search(r'\bжидкост[ьи]\b', c['title'], re.I)
+                   and re.search(r'ручн\w+ клад', c['rendered_answer'], re.I)
+                   and re.search(r'\bжидкост', c['rendered_answer'], re.I)]
+    if not matches and not descriptions and re.fullmatch(
+            r'(?:(?:собираюсь |планирую )?приехать (?:в аэропорт )?на (?:машине|автомобиле) )?'
+            r'(?:сколько стоит парковка|стоимость парковки|какая стоимость парковки|тарифы на парковку)'
+            r'(?: в (?:аэропорту|пулково))?', question):
+        matches = [c for c in cards if 'парковк' in c['title'].casefold()
+                   and 'стоимост' in c['rendered_answer'].casefold() and supports_general_guidance(c)]
+    if len(matches) != 1:
+        return None
+    card = matches[0]
+    if (card.get('action','answer') == 'answer' and not card.get('conditions','').strip()
+            and card.get('status','published') == 'published' and card.get('visibility','public') == 'public'
+            and card['rendered_answer'].strip()):
+        return card
+    return None
+
+
+def _rank_matches(question, rows, limit):
     def terms(value):
         return {word[:5] for word in re.findall(r'[а-яa-z0-9]+',value.casefold().replace('ё','е')) if len(word)>3}
     query=terms(question)
-    rows=[dict(card_id=c['id'],fragment_id=f['id'],text=f['text'])
-          for c in cards for f in answer_fragments(c['rendered_answer'])]
     tokens=[terms(r['text']) for r in rows]
     counts=Counter(t for row in tokens for t in row)
     scored=[(sum(math.log1p(len(rows)/counts[t]) for t in query & ts)/math.sqrt(max(1,len(ts))),r)
@@ -99,7 +170,7 @@ def selected_text(card, selection):
             or not isinstance(ids,list) or not ids
             or any(type(i) is not int or i<1 or i>len(fragments) for i in ids)
             or ids!=sorted(set(ids))):
-        raise ValueError('Укажи fragment_ids из answer выбранной карточки по порядку, без повторов, с ее evidence_id. Фрагменты разрешены только для exact и action=answer.')
+        raise ValueError('Укажи fragment_ids из answer по порядку без повторов. Для справочных ссылок и передачи сотруднику выбери карточку целиком.')
     for i in ids:
         if i>1 and i-1 not in ids and re.match(
                 r'^(?:в (?:остальных|других) случаях|в (?:этом|таком) случае|иначе|тогда|он[аи]?\b|они\b|это\b)',

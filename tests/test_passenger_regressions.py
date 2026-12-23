@@ -11,6 +11,27 @@ from web_client import authenticated_client
 
 
 class PassengerRegressions(FeedbackFixture):
+    def test_parking_price_uses_published_link_with_only_card_id(self):
+        url = 'https://airport.example/parking'
+        self.db.execute("INSERT INTO resources(key,value,visibility,label) VALUES ('parking',?,'public','Оплата парковки')", (url,))
+        answer = 'Ознакомиться со стоимостью, порядком и местом оплаты можно на сайте аэропорта Пулково: {parking}'
+        current = self.db.cards()[0]
+        self.db.save_card(current | {'title':'Как оплатить парковку?', 'answer':'Здравствуйте! ' + answer},
+                          self.card, current['version'])
+        self.engine.ai = GigaChat(self.cfg)
+        decision = {'action':'answer', 'answers':[{'card_id':self.card}]}
+        result = {'choices':[{'message':{'content':json.dumps(decision)}}]}
+        with patch.object(self.engine.ai, 'call', return_value=result) as call:
+            row = self.message('Добрый день! Собираюсь приехать в аэропорт на машине, сколько стоит парковка?')
+        self.assertEqual((row['outcome'],row['status'],row['card_id']), ('answer','sent',self.card))
+        self.assertEqual(row['reply'], self.db.setting('session_intro') + '\n\n' + answer.format(parking=url))
+        self.assertFalse(self.db.conversation(11)['human_mode'])
+        self.assertEqual(self.db.all('SELECT id FROM tickets'), [])
+        call.assert_called_once()
+        messages = call.call_args.kwargs['json']['messages']
+        self.assertNotIn('evidence_id', json.dumps(messages))
+        self.assertNotIn('answer_quote', messages[0]['content'])
+
     def selected(self,ids):
         return dict(action='answer',card_id=ids[0],answers=[dict(card_id=i,answer_scope='exact') for i in ids])
 
